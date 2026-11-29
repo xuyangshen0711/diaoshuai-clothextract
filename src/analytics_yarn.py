@@ -30,11 +30,9 @@ from src.factory.periods import (
 UNMATCHED_MATERIAL = "未匹配原料"
 UNSPECIFIED_COLOR = "未填颜色"
 
-# Market styles are pure numeric/prefix-letter style codes with at most one trailing
-# modifier letter and an optional *N yarn-ply suffix (e.g. 685785, CD0077, 662361A, 563903T*6).
-# Codes carrying Chinese brand names or multi-letter brand tags (e.g. 615510敦奴, 565205乔万尼*6, 663118SFY)
-# are classified as Brand (品牌) styles.
-MARKET_VARIANT_RE = re.compile(r"^[A-Za-z]*\d+[A-Za-z]?(?:\*\d+[A-Za-z]?)?$")
+# Market vs Brand classification is shared with src.factory.codes.StyleCode.is_market
+# (e.g. 685785, CD0077, 7A933, 662361A, 563903T*6, 633125*7 are Market;
+# 615510敦奴, 565205乔万尼*6, 31022玖电*6, 663118SFY are Brand).
 COLOR_SPLIT_RE = re.compile(r"[+＋]")
 PERIOD_KEY_RE = re.compile(r"^(\d{4})-(\d{2})-([123])$")
 
@@ -46,7 +44,8 @@ def is_brand_variant(variant_code: str) -> bool:
     text = (variant_code or "").strip()
     if not text:
         return False
-    return MARKET_VARIANT_RE.fullmatch(text) is None
+    code = parse_style_code(text)
+    return not (code and code.is_market)
 
 
 def resolve_period_key(value: str | None) -> str:

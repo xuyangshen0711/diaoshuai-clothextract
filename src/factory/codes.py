@@ -19,6 +19,10 @@ OWN_CUSTOMER = "本厂自有版本"
 MIN_BASE_LENGTH = 3
 _HEADER_WORDS = {"款号", "大货款号", "设计款号", "合计", "总计", "小计"}
 _CODE = re.compile(r"^(?P<base>[A-Za-z]*\d[A-Za-z0-9]*)(?P<suffix>.*)$")
+# Market styles: pure digits or prefix/in-code letters with digits (e.g. 685785, CD0077, 7A933),
+# optional single trailing modifier letter (e.g. 662361A, 563903T*6), and optional *N gauge/ply suffix.
+# Chinese brand suffixes (even with *6, e.g. 565205乔万尼*6, 31022玖电*6) or multi-letter brand tags (663118SFY) are Brand.
+_MARKET_CODE = re.compile(r"^(?:[A-Za-z]*\d[A-Za-z0-9]*\d|[A-Za-z]*\d+)[A-Za-z]?(?:\*\d+[A-Za-z]?)?$")
 
 
 @dataclass(frozen=True)
@@ -30,7 +34,7 @@ class StyleCode:
 
     @property
     def is_market(self) -> bool:
-        return not self.suffix
+        return not self.suffix and bool(_MARKET_CODE.fullmatch(self.raw))
 
 
 def normalize_code_text(value) -> str:

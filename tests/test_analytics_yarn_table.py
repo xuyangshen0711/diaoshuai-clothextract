@@ -91,12 +91,12 @@ def _insert_order(
 
 
 def test_brand_variant_classification_and_period_snapping():
-    # Market styles (digits + optional prefix letters + optional single modifier letter + optional *N)
-    for code in ("685785", "CD0077", "662361A", "563903T*6", "633125*7"):
+    # Market styles (digits + optional prefix/in-code letters + optional single modifier letter + optional *N)
+    for code in ("685785", "CD0077", "7A933", "662361A", "563903T*6", "633125*7", "565567*6"):
         assert is_brand_variant(code) is False, code
 
     # Brand styles (Chinese brand suffixes, starred brand suffixes, multi-letter brand tags)
-    for code in ("615510敦奴", "20013玖正6", "565205乔万尼*6", "31022玖电*6", "565205黛玛诗*6", "663118SFY"):
+    for code in ("615510敦奴", "7A933若宇", "20013玖正6", "565205乔万尼*6", "31022玖电*6", "565205黛玛诗*6", "663118SFY"):
         assert is_brand_variant(code) is True, code
 
     # Date auto-snapping to 旬 (1-10 上旬, 11-20 中旬, 21-end 下旬)

@@ -67,7 +67,10 @@ def test_rules_category_material_grade_and_customer_type():
     assert material_short("42支50.50/AB") == "50/50"
     assert [grade_of(q) for q in (8000, 7999, 3000, 2999, 1000, 999, 300, 299, 0)] == list("SAABBCCDD")
     assert customer_type("7A933") == "市场" and customer_type("7A933若宇") == "品牌"
-    assert customer_type("633125*7") == "市场"
+    assert customer_type("633125*7") == "市场" and customer_type("565567*6") == "市场"
+    assert customer_type("563903T*6") == "市场" and customer_type("662361A") == "市场"
+    for brand_code in ("565205乔万尼*6", "585895乔万尼*6", "565205黛玛诗*6", "31022玖电*6", "663118SFY", "20013玖正6"):
+        assert customer_type(brand_code) == "品牌", brand_code
     assert customer_type("663636T") == "市场" and customer_type("663169索菲娅") == "品牌"
 
 
