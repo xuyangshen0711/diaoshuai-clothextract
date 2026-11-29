@@ -138,27 +138,57 @@ def test_production_and_guide_imports_replace_by_season(store):
     preview = preview_table(prod, prod.name, "archive")
     assert preview["kind"] == "production" and preview["row_count"] == 3 and preview["ignored_rows"] == 1
     assert preview["season_replace"]["seasons"] == ["2026冬", "2026秋"]
-    assert any("没有填计划数" in w for w in preview["meta"]["warnings"])
+    assert any("没有填计划" in w for w in preview["meta"]["warnings"])
     confirm_table(preview["token"])
-    again = sheet(store, "prod2.xlsx", PRODUCTION, [["663169", "SW663169", "深焙棕", "M", 120]])
+    again = sheet(store, "prod2.xlsx", ["款号", "设计款号", "颜色", "尺码", "下单数"], [["663169", "SW663169", "深焙棕", "M", 120]])
     second = preview_table(again, again.name, "production")
+    assert second["kind"] == "production" and second["meta"]["quantity_column"] == "下单数"
     assert second["season_replace"]["seasons"] == ["2026秋"] and second["season_replace"]["removed_rows"] == 1
+    assert second["season_replace"]["removed_samples"] == [{
+        "variant_code": "663169", "color": "深焙棕", "size_label": "L",
+        "quantity": 0, "design_code": "SW663169", "source_file": "prod.xlsx",
+    }]
     confirm_table(second["token"])
+    # When both 计划 and 下单数 exist in an ERP export, 下单数 takes precedence.
+    both = sheet(store, "prod_both.xlsx", ["款号", "设计款号", "颜色", "尺码", "订单总数", "计划", "下单数"], [
+        ["663169", "SW663169", "深焙棕", "M", 130, 100, 125],
+    ])
+    both_preview = preview_table(both, both.name, "production")
+    assert both_preview["kind"] == "production" and both_preview["meta"]["quantity_column"] == "下单数"
+    assert both_preview["meta"]["parsed_quantity"] == 125
+    assert any("同时包含「下单数」和「计划」" in w for w in both_preview["meta"]["warnings"])
+    assert not any("同时包含「下单数」和「计划」" in w for w in second["meta"]["warnings"])
+    confirm_table(both_preview["token"])
     with catalog.read_database() as conn:
         rows = sorted(tuple(r) for r in conn.execute("SELECT variant_code, size_label, quantity FROM style_production"))
-    assert rows == [("663169", "M", 120), ("669215", "M", 50)]  # 2026冬 untouched, 2026秋 replaced
+    assert rows == [("663169", "M", 125), ("669215", "M", 50)]  # 2026冬 untouched, 2026秋 replaced
 
     guide = sheet(store, "guide.xlsx", GUIDE, [
         ["2026秋", "SW663169", "663169", "深焙棕,藏蓝色", "2/42支50.50", "沈爱和", "乐连荣"],
         ["2026秋", "SW663169", "663169", "深焙棕", "2/42支50.50", "沈爱和", "乐连荣"],
         ["2026秋", "SH663999", "663999", "黑", "2/42支50.50", "沈爱和", "乐连荣"],
+        *(
+            ["2026秋", f"SH664{i:03d}", f"664{i:03d}", "米白", "羊毛", "张设计", "李工艺"]
+            for i in range(11)
+        ),
     ])
     preview = preview_table(guide, guide.name, "guide")
-    assert preview["row_count"] == 2 and preview["meta"]["source_rows"] == 3
+    assert preview["row_count"] == 13 and preview["meta"]["source_rows"] == 14
     confirm_table(preview["token"])
     with catalog.read_database() as conn:
         colors = json.loads(conn.execute("SELECT colors_json FROM style_design_guide WHERE variant_code='663169'").fetchone()[0])
     assert colors == ["深焙棕", "藏蓝色"]
+
+    guide_next = sheet(store, "guide2.xlsx", GUIDE, [
+        ["2026秋", "SW663169", "663169", "深焙棕", "2/42支50.50", "沈爱和", "乐连荣"],
+    ])
+    guide_preview = preview_table(guide_next, guide_next.name, "guide")
+    assert guide_preview["season_replace"]["removed_rows"] == 12
+    assert len(guide_preview["season_replace"]["removed_samples"]) == 12
+    assert guide_preview["season_replace"]["removed_samples"][0] == {
+        "variant_code": "663999", "season": "2026秋", "design_code": "SH663999",
+        "designer": "沈爱和", "craftsman": "乐连荣", "material": "2/42支50.50", "source_file": "guide.xlsx",
+    }
 
 
 def _full_dataset(store):

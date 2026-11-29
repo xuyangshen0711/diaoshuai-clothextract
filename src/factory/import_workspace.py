@@ -503,19 +503,33 @@ def _preview_season_source(path, filename, requested_kind, kind, sheet_rows) -> 
         archive_codes = {r[0] for r in conn.execute("SELECT variant_code FROM style_variants")}
     warnings, notes = [], []
     if kind == "production":
+        if meta.get("has_both_quantity_columns"):
+            warnings.append("表格同时包含「下单数」和「计划」两列，本次仅按「下单数」列导入，已忽略「计划」列。")
         if scope["unknown_codes"]:
             codes = scope["unknown_codes"]
             warnings.append(f"{len(codes)} 个款号不在商品资料里（{'、'.join(codes[:8])}{'等' if len(codes) > 8 else ''}），"
                             "无法判断季节；仍会导入，季度分析会提示。")
         if meta["blank_plan_rows"]:
-            warnings.append(f"{meta['blank_plan_rows']} 行没有填计划数，按 0 件导入；这些款仍算「已生产」。")
+            qty_label = meta.get("quantity_column") or "下单数"
+            warnings.append(f"{meta['blank_plan_rows']} 行没有填{qty_label}，按 0 件导入；这些款仍算「已生产」。")
         notes.append("生产数据按季节整体覆盖：同季节旧的生产数据以本表为准，本表没有的旧行会移除。")
     else:
         outside = len({r["variant_code"] for r in rows} - archive_codes)
         notes.append(f"共 {meta['source_rows']} 行版次，合并为 {len(rows)} 个设计款；其中 {outside} 款尚未进入商品资料（未下展厅）。")
         notes.append("款式指示书按表内季节整体覆盖：同季节旧数据以本表为准。")
     meta.update(warnings=warnings, notes=notes)
-    removed = scope["removed"]
+    if kind == "production":
+        removed = sorted(
+            scope["removed"],
+            key=lambda r: (r.get("variant_code", ""), r.get("color", ""), r.get("size_label", "")),
+        )
+        removed_fields = ("variant_code", "color", "size_label", "quantity", "design_code", "source_file")
+    else:
+        removed = sorted(
+            scope["removed"],
+            key=lambda r: (r.get("season", ""), r.get("variant_code", "")),
+        )
+        removed_fields = ("variant_code", "season", "design_code", "designer", "craftsman", "material", "source_file")
     response = {
         "token": token, "kind": kind, "requested_kind": requested_kind, "source_file": filename,
         "format": meta["format"], "format_label": meta["format_label"], "meta": meta,
@@ -526,7 +540,7 @@ def _preview_season_source(path, filename, requested_kind, kind, sheet_rows) -> 
         "overlap_variants": [], "missing_images": [], "can_confirm": bool(rows),
         "season_replace": {"available": True, "default": True, "mandatory": True, "seasons": scope["seasons"],
                            "removed_rows": len(removed),
-                           "removed_samples": [{k: r.get(k, "") for k in season_sources.KEYS[kind]} for r in removed[:10]]},
+                           "removed_samples": [{k: r.get(k, "") for k in removed_fields} for r in removed]},
     }
     manifest = {"response": response, "rows": rows, "base_rows": rows, "fingerprint": state, "created_at": now()}
     (_folder() / f"{token}.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")

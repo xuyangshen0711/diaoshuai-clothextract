@@ -81,7 +81,7 @@ defineExpose({ openFile })
         <p>系统会自动识别：填了「备货数」的行是<strong>备单</strong>（单独保存，只用于订单与备单对比，不计销量；1 件的小备单忽略）；有数量但没有金额的行是<strong>发样</strong>（后期退回，不计数量）。</p>
       </div>
       <div v-else-if="kind === 'production'" class="meta">
-        <p>新入口：ERP 导出的生产数据，表头需包含 款号、颜色、尺码、计划（设计款号可选）。表尾合计行自动忽略。</p>
+        <p>新入口：ERP 导出的生产数据，表头需包含 款号、颜色、尺码、下单数（兼容旧表头「计划」，设计款号可选）。表尾合计行自动忽略。</p>
         <p>生产数据没有季节列，系统按商品资料中这些款号的季节整体覆盖同季旧数据。</p>
       </div>
       <div v-else class="meta">
@@ -94,10 +94,10 @@ defineExpose({ openFile })
       <div class="preview-title"><strong>{{ preview.source_file }}</strong><span class="type-label">{{ preview.format_label }}</span></div>
       <p class="meta">识别依据：{{ preview.meta.evidence_columns?.join('、') }}。共 {{ preview.style_codes.length }} 个本厂款号、{{ preview.row_count }} 条有效记录。</p>
       <p v-if="preview.kind === 'archive'" class="meta">一级、二级品类按表格内容导入，空白单元格保留为空；不会由 AI 猜测或补填。</p>
-      <div v-if="rangeReady" class="preview-counts"><span>新增 <strong>{{ preview.counts.new }}</strong></span><span>更新 <strong>{{ preview.counts.updated }}</strong></span><span>无变化 <strong>{{ preview.counts.unchanged }}</strong></span><span :class="{ 'gap-text': preview.issue_count }">异常行 <strong>{{ preview.issue_count }}</strong></span><span v-if="preview.kind === 'production' && preview.meta.parsed_quantity != null">计划总件数 <strong>{{ n(preview.meta.parsed_quantity) }}</strong> 件</span></div>
+      <div v-if="rangeReady" class="preview-counts"><span>新增 <strong>{{ preview.counts.new }}</strong></span><span>更新 <strong>{{ preview.counts.updated }}</strong></span><span>无变化 <strong>{{ preview.counts.unchanged }}</strong></span><span :class="{ 'gap-text': preview.issue_count }">异常行 <strong>{{ preview.issue_count }}</strong></span><span v-if="preview.kind === 'production' && preview.meta.parsed_quantity != null">下单总件数 <strong>{{ n(preview.meta.parsed_quantity) }}</strong> 件</span></div>
       <p v-if="preview.counts.updated && preview.kind === 'archive'" class="workspace-notice">更新会覆盖表格对应字段，包括空值。请确认该表为要使用的档案版本。</p>
       <p v-if="preview.meta.parsed_quantity != null && preview.kind === 'sales'">本次计入销量 {{ preview.meta.parsed_quantity.toLocaleString() }} 件，金额 ¥{{ preview.meta.parsed_amount?.toLocaleString() }}。</p>
-      <p v-if="preview.meta.parsed_quantity != null && preview.kind === 'production'" class="complete-note">本次计划总件数 <strong>{{ n(preview.meta.parsed_quantity) }}</strong> 件（共 {{ n(preview.meta.style_count) }} 个大货款号<template v-if="preview.meta.blank_plan_rows">，其中 {{ n(preview.meta.blank_plan_rows) }} 行未填计划数按 0 件计</template>）。</p>
+      <p v-if="preview.meta.parsed_quantity != null && preview.kind === 'production'" class="complete-note">本次下单总件数 <strong>{{ n(preview.meta.parsed_quantity) }}</strong> 件（共 {{ n(preview.meta.style_count) }} 个大货款号<template v-if="preview.meta.blank_plan_rows">，其中 {{ n(preview.meta.blank_plan_rows) }} 行未填下单数按 0 件计</template>）。</p>
       <p v-if="preview.meta.reconcile_note" :class="preview.meta.reconciled === false ? 'error' : 'complete-note'">{{ preview.meta.reconcile_note }}</p>
       <p v-if="preview.meta.warnings?.length" class="workspace-notice">{{ preview.meta.warnings.join('；') }}</p>
       <p v-for="item in preview.meta.notes || []" :key="item" class="meta">{{ item }}</p>
@@ -130,6 +130,33 @@ defineExpose({ openFile })
         <strong>整季覆盖：{{ preview.season_replace.seasons.join('、') || '（商品资料中未找到这些款号的季节）' }}</strong>
         <p v-if="preview.season_replace.removed_rows">同季节旧数据中有 {{ n(preview.season_replace.removed_rows) }} 行本表没有，导入后会移除。</p>
         <p v-else>同季节没有需要移除的旧数据。</p>
+        <details v-if="preview.season_replace.removed_samples.length" class="removed-details" :open="preview.season_replace.removed_rows <= 5">
+          <summary>查看将被移除的旧数据（共 {{ n(preview.season_replace.removed_rows) }} 行）</summary>
+          <div class="removed-table-wrap" tabindex="0" role="region" aria-label="将被移除的旧数据全量清单，可上下滚动">
+            <table class="workspace-table removed-table">
+              <thead><tr>
+                <th>大货款号</th>
+                <template v-if="preview.kind === 'production'"><th>颜色 / 尺码</th><th>下单数</th><th>设计款号</th></template>
+                <template v-else><th>季节</th><th>设计款号</th><th>设计师</th><th>工艺师</th><th>原料名称</th></template>
+              </tr></thead>
+              <tbody><tr v-for="(row, index) in preview.season_replace.removed_samples" :key="index">
+                <th>{{ row.variant_code }}</th>
+                <template v-if="preview.kind === 'production'">
+                  <td>{{ row.color }} / {{ row.size_label }}</td>
+                  <td>{{ n(row.quantity) }}</td>
+                  <td>{{ row.design_code || '—' }}</td>
+                </template>
+                <template v-else>
+                  <td>{{ row.season || '—' }}</td>
+                  <td>{{ row.design_code || '—' }}</td>
+                  <td>{{ row.designer || '未填写' }}</td>
+                  <td>{{ row.craftsman || '未填写' }}</td>
+                  <td>{{ row.material || '—' }}</td>
+                </template>
+              </tr></tbody>
+            </table>
+          </div>
+        </details>
       </div>
       <p v-if="preview.overlap_variants.length" class="workspace-notice">{{ preview.overlap_variants.slice(0, 8).join('、') }}{{ preview.overlap_variants.length > 8 ? '等版本' : '' }}同时有汇总和订单明细。以订单明细为准，未标注历史范围的汇总保留用于核对，避免重复累加。</p>
       <div v-if="preview.kind === 'sales' && preview.format !== 'sales_lines'" class="summary-policy"><h4>汇总的使用方式</h4>
@@ -149,7 +176,7 @@ defineExpose({ openFile })
             <th>大货款号</th><th>本厂款号</th>
             <template v-if="preview.kind === 'archive'"><th>客户版本</th><th>季节</th><th>一级品类</th><th>二级品类</th><th>设计款号</th></template>
             <template v-else-if="preview.kind === 'sales'"><th>颜色 / 尺码</th><th>订单数据</th></template>
-            <template v-else-if="preview.kind === 'production'"><th>颜色 / 尺码</th><th>计划数</th><th>设计款号</th></template>
+            <template v-else-if="preview.kind === 'production'"><th>颜色 / 尺码</th><th>下单数</th><th>设计款号</th></template>
             <template v-else><th>季节</th><th>设计师</th><th>工艺师</th><th>原料</th></template>
             <th>处理</th>
           </tr></thead>
@@ -186,7 +213,7 @@ defineExpose({ openFile })
       <p v-if="!preview.can_confirm" class="error">未找到有效数据，请修正表格后重新选择。</p>
     </div>
     <div v-if="result" class="import-success" role="status"><h4>{{ result.source_file }} 已导入</h4><p>新增 {{ result.imported }} 条，更新 {{ result.updated }} 条，{{ result.unchanged }} 条无变化。</p>
-      <p v-if="result.kind === 'production' && result.parsed_quantity != null">本次计划总件数 <strong>{{ n(result.parsed_quantity) }}</strong> 件<template v-if="result.style_count">（共 {{ n(result.style_count) }} 个大货款号）</template>。</p>
+      <p v-if="result.kind === 'production' && result.parsed_quantity != null">本次下单总件数 <strong>{{ n(result.parsed_quantity) }}</strong> 件<template v-if="result.style_count">（共 {{ n(result.style_count) }} 个大货款号）</template>。</p>
       <p v-if="result.season_replace?.enabled">已整季覆盖 {{ result.season_replace.seasons.join('、') }}<span v-if="result.season_replace.removed_rows">，移除旧行 {{ result.season_replace.removed_rows }} 条{{ result.season_replace.backup_id ? '（已备份，可恢复）' : '' }}</span>。</p>
       <SalesImportTotals v-if="result.kind === 'sales'" :report="result" />
       <div class="toolbar">
@@ -201,4 +228,9 @@ defineExpose({ openFile })
 <style scoped>
 .exclusion-list { margin: .35rem 0 0; padding-left: 1.2rem; }
 .season-replace details ul { margin: .35rem 0 0; padding-left: 1.2rem; font-size: .85em; }
+.removed-details { margin-top: .45rem; }
+.removed-details summary { cursor: pointer; font-weight: 600; font-size: .9em; }
+.removed-table-wrap { margin-top: .45rem; max-height: 280px; overflow: auto; border: 1px solid rgba(0, 0, 0, .08); border-radius: 6px; background: #fff; }
+.removed-table { width: 100%; font-size: .85em; margin: 0; }
+.removed-table thead th { position: sticky; top: 0; background: #f7f5f0; z-index: 1; }
 </style>

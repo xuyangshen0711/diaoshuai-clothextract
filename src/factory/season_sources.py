@@ -28,7 +28,8 @@ COLUMNS = {
     "guide": ("variant_code", "season", "style_code", "design_code", "material", "designer", "craftsman",
               "colors_json", "source_file", "updated_at"),
 }
-REQUIRED = {"production": ("款号", "颜色", "尺码", "计划"), "guide": ("季节", "大货款号", "设计师")}
+PRODUCTION_QTY_COLUMNS = ("下单数", "计划")
+REQUIRED = {"production": ("款号", "颜色", "尺码"), "guide": ("季节", "大货款号", "设计师")}
 
 
 def _check_kind(rows, expected: str) -> None:
@@ -44,6 +45,9 @@ def parse_production_rows(path: Path, *, sheet_rows=None) -> tuple[list[dict], d
     _check_kind(rows, "production")
     header_index, headers = find_header(rows, "款号")
     missing = [name for name in REQUIRED["production"] if name not in headers]
+    qty_col = next((name for name in PRODUCTION_QTY_COLUMNS if name in headers), None)
+    if qty_col is None:
+        missing.append("下单数（或计划）")
     if missing:
         raise ValueError("生产数据缺少列：" + "、".join(missing))
     idx = {name: column_index(headers, name) for name in headers if name}
@@ -62,7 +66,7 @@ def parse_production_rows(path: Path, *, sheet_rows=None) -> tuple[list[dict], d
             issues.append({"row": number, "style_code": plain_text(cell_at(row, idx.get("款号"))),
                            "message": "款号无效" if code is None else "缺少颜色或尺码"})
             continue
-        plan = parse_number(cell_at(row, idx.get("计划")))
+        plan = parse_number(cell_at(row, idx.get(qty_col)))
         if plan is None:
             blank_plan += 1
         key = (code.raw, color, size_label)
@@ -72,7 +76,10 @@ def parse_production_rows(path: Path, *, sheet_rows=None) -> tuple[list[dict], d
         })
         item["quantity"] += int(round(plan or 0))
     parsed = list(collapsed.values())
-    meta = {**describe_headers(headers), "parsed_rows": len(parsed), "blank_plan_rows": blank_plan,
+    meta = {**describe_headers(headers), "quantity_column": qty_col,
+            "has_both_quantity_columns": ("下单数" in headers and "计划" in headers),
+            "parsed_rows": len(parsed),
+            "blank_plan_rows": blank_plan,
             "parsed_quantity": sum(r["quantity"] for r in parsed), "style_count": len({r["variant_code"] for r in parsed})}
     return parsed, meta, issues, ignored
 
