@@ -16,7 +16,7 @@ import json
 import re
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from io import BytesIO
 from typing import Literal
@@ -26,6 +26,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from src.db import json_extract
 from src.factory.codes import parse_style_code
 from src.factory.colors import classify_color
+from src.factory.origins import purchased_styles
 from src.factory.periods import parse_order_date
 from src.factory.season_rules import (
     CATEGORY_ORDER, GRADE_LABELS, GRADES, NO_PRODUCTION, OTHER_MATERIAL, UNFILLED_CATEGORY, UNPLANNED_PREFIX,
@@ -94,7 +95,7 @@ class _Data:
     first_day: date | None
     last_day: date | None
     include_brand: bool = False
-    excluded_brand_sku: int = 0
+    excluded_brand_codes: list[str] = field(default_factory=list)
     undated_orders: int = 0
     material_ab: dict[str, bool] = field(default_factory=dict)
 
@@ -165,11 +166,11 @@ def _load(conn, filters: SeasonFilters) -> _Data:
     include_brand = bool(filters.include_brand)
     styles: dict[str, _Style] = {}
     material_ab: dict[str, bool] = {}
-    excluded_brand_sku = 0
+    excluded_brand_codes = []
     for row in conn.execute(f"SELECT * FROM style_variants WHERE season IN ({_marks(seasons)})", seasons):
         ctype = customer_type(row["variant_code"])
         if not include_brand and ctype == BRAND:
-            excluded_brand_sku += 1
+            excluded_brand_codes.append(row['style_code'])
             continue
         group, ab = material_group(row["material"])
         material_ab[group] = material_ab.get(group, False) or ab
@@ -195,20 +196,21 @@ def _load(conn, filters: SeasonFilters) -> _Data:
         if day:
             first = day if first is None or day < first else first
             last = day if last is None or day > last else last
+        order_kind = (row["order_kind"] or "").strip()
         orders.append({"code": row["variant_code"], "style_code": row["style_code"], "color": (row["color"] or "").strip(),
                        "size": row["size_label"], "qty": int(row["quantity"] or 0), "amt": float(row["amount"] or 0),
-                       "kind": row["order_kind"] or "订单", "day": day,
+                       "kind": "订单" if order_kind in {"", "首单"} else order_kind, "day": day,
                        "cust": (row["customer_raw"] or "").strip() or (row["customer"] or "").strip()})
     stock = []
     for row in conn.execute(
-            "SELECT variant_code, color, size_label, quantity, order_date FROM style_stock_lines "
+            "SELECT variant_code, style_code, color, size_label, quantity, order_date FROM style_stock_lines "
             f"WHERE season IN ({_marks(seasons)})", seasons):
         if not include_brand and customer_type(row["variant_code"]) == BRAND:
             continue
         day = parse_order_date(row["order_date"])
         if day is None or (filters.cutoff and day > filters.cutoff):
             continue
-        stock.append({"code": row["variant_code"], "color": (row["color"] or "").strip(), "size": row["size_label"],
+        stock.append({"code": row["variant_code"], "style_code": row["style_code"], "color": (row["color"] or "").strip(), "size": row["size_label"],
                       "qty": int(row["quantity"] or 0), "day": day})
     archive_all = {r["variant_code"] for r in conn.execute("SELECT variant_code FROM style_variants")}
     prod_skc, outside = set(), set()
@@ -220,14 +222,14 @@ def _load(conn, filters: SeasonFilters) -> _Data:
         elif row["variant_code"] not in archive_all:
             outside.add(row["variant_code"])
     guide = [dict(r) for r in conn.execute(
-        f"SELECT variant_code, designer, craftsman FROM style_design_guide WHERE season IN ({_marks(seasons)})", seasons)
+        f"SELECT variant_code, style_code, designer, craftsman FROM style_design_guide WHERE season IN ({_marks(seasons)})", seasons)
         if include_brand or customer_type(r["variant_code"]) != BRAND]
     cutoff = filters.cutoff or last
     compare = filters.compare or ((cutoff - timedelta(days=10)) if cutoff else None)
     return _Data(seasons=seasons, styles=styles, orders=orders, stock=stock, prod_skc=prod_skc,
                  prod_codes={c for c, _ in prod_skc}, prod_outside=sorted(outside), guide=guide,
                  images=own_factory_images(conn), cutoff=cutoff, compare=compare, first_day=first, last_day=last,
-                 include_brand=include_brand, excluded_brand_sku=excluded_brand_sku,
+                 include_brand=include_brand, excluded_brand_codes=excluded_brand_codes,
                  undated_orders=undated, material_ab=material_ab)
 
 
@@ -378,10 +380,60 @@ def _checks(data: _Data, calc: _Calc) -> list[dict]:
     return checks
 
 
+def _review_data(tracking: _Data, purchased: frozenset[str]) -> _Data:
+    if not purchased:
+        return tracking
+
+    def made_variant(code):
+        parsed = parse_style_code(code)
+        return (parsed.base if parsed else code) not in purchased
+
+    styles = {code: style for code, style in tracking.styles.items() if style.style_code not in purchased}
+    orders = [row for row in tracking.orders if row["style_code"] not in purchased]
+    dates = [row["day"] for row in orders if row["day"]]
+    material_ab = {}
+    for style in styles.values():
+        group, ab = material_group(style.material_raw)
+        material_ab[group] = material_ab.get(group, False) or ab
+    return replace(tracking, styles=styles, orders=orders,
+                   stock=[row for row in tracking.stock if row["style_code"] not in purchased],
+                   guide=[row for row in tracking.guide if row["style_code"] not in purchased],
+                   prod_skc={(code, color) for code, color in tracking.prod_skc if code in styles},
+                   prod_codes=tracking.prod_codes.intersection(styles),
+                   prod_outside=[code for code in tracking.prod_outside if made_variant(code)],
+                   images={code: image for code, image in tracking.images.items() if code not in purchased},
+                   excluded_brand_codes=[c for c in tracking.excluded_brand_codes if c not in purchased],
+                   undated_orders=len(orders) - len(dates), material_ab=material_ab,
+                   first_day=min(dates, default=None), last_day=max(dates, default=None))
+
+
+def _overview(data, calc):
+    grade_counts = dict.fromkeys(GRADE_LABELS, 0)
+    for code in calc.codes:
+        grade_counts[calc.label(code)] += 1
+    return {**calc.headline(calc.codes), "skc": calc.total_skc, "quantity": calc.total_q,
+            "amount": round(calc.total_a, 2), "grade_counts": grade_counts,
+            "market_sku": sum(s.ctype == MARKET for s in data.styles.values()),
+            "brand_sku": sum(s.ctype == BRAND for s in data.styles.values()),
+            "excluded_brand_sku": len(data.excluded_brand_codes),
+            "image_styles": sum(s.style_code in data.images for s in data.styles.values())}
+
+
 # ---------------------------------------------------------------- report
 def build_season_report(conn, filters: SeasonFilters, *, full: bool = False) -> dict:
-    data = _load(conn, filters)
+    tracking = _load(conn, filters)
+    purchased = purchased_styles(conn)
+    if purchased:
+        # Only a reassignment affecting this report should expire its export snapshot.
+        codes = {style.style_code for style in tracking.styles.values()}
+        codes.update(tracking.excluded_brand_codes)
+        for rows in (tracking.orders, tracking.stock, tracking.guide):
+            codes.update(row["style_code"] for row in rows)
+        codes.update(parsed.base for code in tracking.prod_outside if (parsed := parse_style_code(code)))
+        purchased = purchased.intersection(codes)
+    data = _review_data(tracking, purchased)
     calc = _Calc(data)
+    tracking_calc = calc if tracking is data else _Calc(tracking)
     materials = _materials(data)
     plans = _plans(data)
     by_material = {m: [c for c, s in data.styles.items() if s.material == m] for m in materials}
@@ -390,9 +442,6 @@ def build_season_report(conn, filters: SeasonFilters, *, full: bool = False) -> 
     material_rows = [{**calc.group_row(_material_label(data, m), by_material[m]), "key": m} for m in materials]
     plan_rows = [{**calc.group_row(p, by_plan[p]), "key": p} for p in plans]
     totals = calc.group_row("总计", calc.codes)
-    grade_counts = {label: 0 for label in GRADE_LABELS}
-    for c in calc.codes:
-        grade_counts[calc.label(c)] += 1
 
     def share_rows(codes, key):
         groups = defaultdict(list)
@@ -429,6 +478,8 @@ def build_season_report(conn, filters: SeasonFilters, *, full: bool = False) -> 
     snapshot = hashlib.sha256(json.dumps([
         data.seasons, data.include_brand, str(data.cutoff), str(data.compare), len(data.styles), len(data.orders),
         calc.total_q, round(calc.total_a, 2), len(data.prod_skc), len(data.guide), len(data.stock), len(data.images),
+        sorted(purchased), len(tracking.styles), len(tracking.orders), len(tracking.stock),
+        sum(tracking_calc.q.values()), round(sum(tracking_calc.a.values()), 2),
     ], default=str).encode()).hexdigest()
     report = {
         "scope": {"seasons": data.seasons, "include_brand": data.include_brand,
@@ -437,12 +488,7 @@ def build_season_report(conn, filters: SeasonFilters, *, full: bool = False) -> 
                   "first_order_date": data.first_day.isoformat() if data.first_day else None,
                   "last_order_date": data.last_day.isoformat() if data.last_day else None},
         "checks": _checks(data, calc),
-        "overview": {**calc.headline(calc.codes), "skc": calc.total_skc, "quantity": calc.total_q,
-                     "amount": round(calc.total_a, 2), "grade_counts": grade_counts,
-                     "market_sku": sum(1 for s in data.styles.values() if s.ctype == MARKET),
-                     "brand_sku": sum(1 for s in data.styles.values() if s.ctype == BRAND),
-                     "excluded_brand_sku": data.excluded_brand_sku,
-                     "image_styles": sum(1 for s in data.styles.values() if s.style_code in data.images)},
+        "overview": _overview(data, calc),
         "materials": {"rows": material_rows, "totals": totals},
         "categories": {"rows": plan_rows, "totals": totals},
         "walls": {"category": category_walls, "material": material_walls},
@@ -451,11 +497,17 @@ def build_season_report(conn, filters: SeasonFilters, *, full: bool = False) -> 
         "snapshot": snapshot,
     }
     if full:
+        report["tracking_overview"] = {
+            **_overview(tracking, tracking_calc),
+            # Daily tracking also shows eligible orders that do not yet have an ERP archive.
+            "quantity": sum(tracking_calc.q.values()), "amount": round(sum(tracking_calc.a.values()), 2),
+        }
+        report["tracking_checks"] = _checks(tracking, tracking_calc) if purchased else report["checks"]
         report["detail"] = {
-            "orders_table": _order_table(data, calc),
-            "cycle": _cycle(data),
+            "orders_table": _order_table(tracking, tracking_calc),
+            "cycle": _cycle(tracking),
             "colors": _colors_tables(data, calc, materials),
-            "stock": _stock_blocks(data, calc),
+            "stock": _stock_blocks(tracking, tracking_calc),
         }
     return report
 
@@ -897,20 +949,23 @@ def render_season_workbook(report: dict, thumbnails: dict[str, bytes], *, export
     }
     include_tracking = export_scope in ("all", "tracking")
     include_review = export_scope in ("all", "review")
+    ov = report["tracking_overview"] if export_scope == "tracking" else report["overview"]
     brand_note = (
-        f"市场款 {report['overview']['market_sku']} + 品牌专款 {report['overview']['brand_sku']}"
+        f"市场款 {ov['market_sku']} + 品牌专款 {ov['brand_sku']}"
         if scope.get("include_brand")
-        else f"仅市场款（已按规则排除 {report['overview'].get('excluded_brand_sku', 0)} 款品牌专款）"
+        else f"仅市场款（已按规则排除 {ov.get('excluded_brand_sku', 0)} 款品牌专款）"
     )
 
     # 口径说明
     ws = wb.create_sheet("口径说明")
-    ov = report["overview"]
+    checks = report["tracking_checks"] if export_scope == "tracking" else report["checks"]
+    scope_note = "日常跟踪按本厂＋外采统计" if export_scope == "tracking" else "季度复盘仅统计本厂"
     lines = [
         f"{scope_titles[export_scope]} · {seasons}",
         f"统计截止：{scope['cutoff'] or '—'}；「增长 / 新增」对比日：{scope['compare'] or '—'}（对比日之后、截止日之前的订单）",
-        f"统计口径：{brand_note}；SKU {ov['sku']}，订货 {ov['ordered']}，生产 {ov['produced']}，"
+        f"{scope_note}；{brand_note}；SKU {ov['sku']}，订货 {ov['ordered']}，生产 {ov['produced']}，"
         f"SKC {ov['skc']}，订单 {ov['quantity']:,} 件、¥{ov['amount']:,.0f}",
+        *([f"日常跟踪另含外采：商品资料 {report['tracking_overview']['sku']} 款，订单 {report['tracking_overview']['quantity']:,} 件"] if export_scope == "all" else []),
         "SKU = 商品资料的款数（大货款号）；订货 SKU = 订单数据中的款数；生产数 = 生产数据中的款数；SKC = 单款单色",
         "动销率 = 订货 SKU ÷ SKU；生产比（等级表称产销率）= 生产款数 ÷ SKU；无效率 = 无产量 ÷ SKU；颜色表产销率 = 生产 SKC ÷ SKC",
         "等级按单款累计订单件数（订单 + 补单）：" + "，".join(f"{g['name']} ≥ {g['min']:,}" for g in report["grades"])
@@ -923,7 +978,7 @@ def render_season_workbook(report: dict, thumbnails: dict[str, bytes], *, export
         "数据检查：",
         *[f"· {c['title']}：{c['detail']}" + (f"（{c['count']} 款：{'、'.join(c['codes'][:12])}"
                                                f"{'等' if c['count'] > 12 else ''}）" if c["count"] else "")
-          for c in report["checks"]],
+          for c in checks],
     ]
     for i, text in enumerate(lines, 1):
         ws.cell(i, 1, text).font = Font(bold=i == 1, size=13 if i == 1 else 10)

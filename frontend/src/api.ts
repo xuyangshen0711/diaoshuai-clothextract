@@ -24,7 +24,11 @@ export type ReviewStatus = 'pending' | 'approved' | 'rejected'
 
 export type CoverCrop = { left: number; top: number; right: number; bottom: number }
 
+export type FactoryOrigin = '本厂' | '外采'
+export const factoryOrigins: readonly FactoryOrigin[] = ['本厂', '外采']
+
 export type CatalogItem = {
+  factory_origin?: FactoryOrigin | null
   id: string
   image_path: string
   image_url: string
@@ -523,9 +527,9 @@ export async function transferUpload(id: string, files: UploadEntry[], progress:
 export function inspectUpload(id: string) {
   return request<{ items: InspectedFile[] }>(`/api/import/uploads/${id}/inspect`, { method: 'POST' })
 }
-export function commitUpload(id: string, indices: number[], backend: string) {
+export function commitUpload(id: string, indices: number[], backend: string, factoryOrigins?: Record<number, FactoryOrigin>) {
   return request<ImportJob>(`/api/import/uploads/${id}/commit`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ indices, backend }) })
+    body: JSON.stringify({ indices, backend, factory_origins: factoryOrigins }) })
 }
 
 type DeletionResult = { deleted: number; cleanup_pending: number }
@@ -717,7 +721,7 @@ export function rebuildIndex() {
   return request<{ ok: boolean; catalog_count: number }>('/api/index/rebuild', { method: 'POST' })
 }
 
-export type WorkspaceRow = { style_code: string; has_image: boolean; has_archive: boolean; has_sales: boolean; record_id: string | null; pending_review: boolean; missing: string[] }
+export type WorkspaceRow = { factory_origin: FactoryOrigin; style_code: string; has_image: boolean; has_archive: boolean; has_sales: boolean; record_id: string | null; pending_review: boolean; missing: string[] }
 export type FactoryWorkspace = {
   counts: { styles: number; missing_images: number; missing_archives: number; no_sales: number; pending_review: number }
   items: WorkspaceRow[]; total: number; page: number; page_size: number
@@ -760,7 +764,13 @@ export type SalesImportImpact = {
   retained_rows: number; summaries_deactivated: number; summaries_reactivated: number
   orders: ImportMetricChange; counted: ImportMetricChange
 }
-export type InspectedFile = { name: string; kind: string; action: string; style_code: string; message: string; width?: number; height?: number }
+export type InspectedFile = { factory_origin?: FactoryOrigin; name: string; kind: string; action: string; style_code: string; message: string; width?: number; height?: number }
+export function setFactoryOrigin(styleCodes: string[], origin: FactoryOrigin) {
+  return request<{ count: number; factory_origin: FactoryOrigin }>('/api/import/factory-origin', {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ style_codes: styleCodes, origin }),
+  })
+}
 export function getFactoryWorkspace(status = 'missing', q = '', page = 1, verifyRemote = true) {
   const qs = new URLSearchParams({ status, q, page: String(page) })
   if (!verifyRemote) qs.set('verify_remote', 'false')

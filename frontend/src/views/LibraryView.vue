@@ -3,6 +3,9 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   batchMoveSourceCategory,
+  factoryOrigins,
+  setFactoryOrigin,
+  type FactoryOrigin,
   deleteGalleryImages,
   getCatalog,
   getFilters,
@@ -121,6 +124,10 @@ const sort = computed(() =>
     : 'imported',
 )
 const periodOptions = computed(() => libraryMeta.value.factory['下单'] || [])
+const originFilter = computed(() => {
+  const value = route.query.factory_origin
+  return value === '本厂' || value === '外采' ? value : ''
+})
 const ownFactory = computed(() => sourceCategory.value === '本厂产品')
 const pendingFactory = ref(0)
 let factoryRequest: ReturnType<typeof getFactoryWorkspace> | undefined
@@ -250,6 +257,7 @@ const facetQueryKeys = [
   'group',
   'ordered_from',
   'ordered_to',
+  'factory_origin',
 ]
 function setSource(value: string) {
   const next = { ...route.query }
@@ -366,6 +374,7 @@ async function load() {
     ordered_from: ownFactory.value ? filters.value.ordered_from : '',
     ordered_to: ownFactory.value ? filters.value.ordered_to : '',
     source_category: sourceCategory.value,
+    factory_origin: ownFactory.value ? originFilter.value : '',
     sort: sort.value,
     exclude_samples: true,
     tag_origin: tagOrigin.value,
@@ -431,6 +440,25 @@ function pickDefaultTargetCategory() {
 watch(sourceCategory, () => {
   pickDefaultTargetCategory()
 })
+
+async function classifySelected(origin: FactoryOrigin) {
+  const codes = selectedItems.value.map(item => item.style_code)
+  if (!ownFactory.value || !codes.length || codes.some(code => !code) || loading.value || moving.value || deleting.value) return
+  moving.value = true
+  bulkMessage.value = ''
+  error.value = ''
+  try {
+    const result = await setFactoryOrigin(codes, origin)
+    selected.value.clear()
+    lastSelectedId.value = ''
+    bulkMessage.value = `已将 ${result.count} 款标为${result.factory_origin}。`
+    await load()
+  } catch (reason) {
+    error.value = reason instanceof Error ? reason.message : String(reason)
+  } finally {
+    moving.value = false
+  }
+}
 
 function toggleSelectionMode() {
   selectionMode.value = !selectionMode.value
@@ -645,6 +673,13 @@ watch(() => route.query, () => {
           ? { name: 'analytics' }
           : { name: 'analytics', query: { tab: 'questions', source: sourceCategory } }"
       >{{ ownFactory ? '数据分析' : '问数据' }}</RouterLink>
+    </div>
+    <div v-if="ownFactory" class="filter-row">
+      <span class="filter-row-label">款式来源</span>
+      <div class="filter-scroll" role="group" aria-label="本厂产品来源">
+        <button v-for="origin in ['全部', ...factoryOrigins]" :key="origin" class="chip"
+          :aria-pressed="(originFilter || '全部') === origin" @click="setFilter('factory_origin', origin)">{{ origin }}</button>
+      </div>
     </div>
     <div v-if="ownFactory" class="factory-library-tools">
       <RouterLink :to="{ path: '/import', query: { mode: 'factory' } }">管理本厂资料与导入</RouterLink>
@@ -940,6 +975,11 @@ watch(() => route.query, () => {
       </div>
 
       <div class="selection-toolbar-actions">
+        <div v-if="ownFactory" class="selection-move-group" role="group" aria-label="批量设置款式来源">
+          <button v-for="origin in factoryOrigins" :key="origin" class="btn small"
+            :disabled="loading || moving || deleting || !selectedItems.length || selectedItems.some(item => !item.style_code)"
+            @click="classifySelected(origin)">标为{{ origin }}</button>
+        </div>
         <div class="selection-move-group">
           <label for="bulk-category">转移至板块</label>
           <select id="bulk-category" v-model="bulkCategory" :disabled="moving || deleting">
@@ -1031,7 +1071,7 @@ watch(() => route.query, () => {
                 tagStatus(item)
               }}</span>
               <span v-if="item.source_category === '本厂产品'" class="gallery-factory-badge"
-                >本厂产品</span
+                >{{ item.factory_origin || '本厂' }}</span
               >
             </div>
             <div class="gallery-card-body">

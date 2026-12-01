@@ -152,6 +152,10 @@ def test_mysql_copy_json_and_upsert_when_server_is_local(store, monkeypatch):
     with pytest.raises(catalog.CatalogConflict):
         catalog.save_catalog([other])
 
+    from src.factory.origins import existing_style_codes, purchased_styles, set_factory_origins
+    with catalog._database() as db:
+        set_factory_origins(db, {"516083": "外采"})
+
     monkeypatch.setenv("MYSQL_HOST", "127.0.0.1")
     monkeypatch.setenv("MYSQL_PORT", "3306")
     monkeypatch.setenv("MYSQL_USER", account["user"])
@@ -167,7 +171,13 @@ def test_mysql_copy_json_and_upsert_when_server_is_local(store, monkeypatch):
         copied = copy_sqlite_to_mysql(catalog.DATABASE_PATH, conn, replace=True)
     finally:
         conn.close()
-    assert copied["records"] >= 1
+    assert copied["records"] >= 1 and copied["factory_purchased_styles"] == 1
+    with catalog._database() as db:
+        assert existing_style_codes(db, ["516083", "999999"]) == {"516083"}
+        assert purchased_styles(db) == {"516083"}
+        set_factory_origins(db, {"516083": "外采"})
+        set_factory_origins(db, {"516083": "本厂"})
+        assert not purchased_styles(db)
     loaded = catalog.load_catalog()
     assert loaded[0].style_code == "516083"
     assert loaded[0].tags.品类

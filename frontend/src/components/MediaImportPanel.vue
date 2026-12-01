@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { createUpload, transferUpload, inspectUpload, commitUpload, type InspectedFile, type ImportJob } from '../api'
+import { createUpload, transferUpload, inspectUpload, commitUpload, factoryOrigins, type FactoryOrigin, type InspectedFile, type ImportJob } from '../api'
 import { rememberJob, refreshJobs } from '../composables/importJobs'
 import { readEntry } from '../utils/importFiles'
 import { fileSizeLabel } from '../utils/source'
@@ -8,7 +8,7 @@ import { batchProblem, fileLimit, fileProblem, MAX_BATCH_BYTES, MB } from '../ut
 import { trackUpload } from '../composables/uploadActivity'
 const props = defineProps<{ factory: boolean; backend: string; targetCode: string }>()
 const emit = defineEmits<{ submitted: [job: ImportJob]; table: [kind: 'archive' | 'sales' | 'production' | 'guide', file: File] }>()
-type Queued = { key: number; file: File; path: string; code: string; thumbnail: string }
+type Queued = { origin?: FactoryOrigin; key: number; file: File; path: string; code: string; thumbnail: string }
 const files = ref<Queued[]>([])
 const category = ref(props.factory ? '本厂产品' : '网图趋势')
 const inspected = ref<InspectedFile[] | null>(null)
@@ -44,7 +44,7 @@ const invalid = computed(() => inspected.value?.filter(f => ['invalid', 'route']
 const unchanged = computed(() => inspected.value?.filter(f => f.action === 'unchanged').length || 0)
 function invalidate() { inspected.value = null; skipInvalid.value = false; uploadId.value = ''; uploadedBytes.value = 0; error.value = ''; currentFile.value = null }
 watch(category, invalidate)
-watch(() => props.targetCode, () => { if (props.targetCode && files.value.length === 1) { files.value[0]!.code = props.targetCode; invalidate() } })
+watch(() => props.targetCode, () => { if (props.targetCode && files.value.length === 1) { files.value[0]!.code = props.targetCode; files.value[0]!.origin = undefined; invalidate() } })
 function add(values: File[]) {
   error.value = ''; message.value = ''; invalidate()
   const seen = new Set(files.value.map(f => f.path.toLowerCase()))
@@ -93,6 +93,9 @@ async function inspect() {
     if (disposed) return
     phase.value = 'inspecting'
     inspected.value = (await inspectUpload(uploadId.value)).items
+    for (const [i, row] of inspected.value.entries()) {
+      if (row.action === 'unchanged') files.value[i]!.origin = undefined
+    }
   }
   catch (e) {
     error.value = e instanceof TypeError ? '网络连接中断或服务器暂时无法连接。请检查网络后重试。' : e instanceof Error ? e.message : String(e)
@@ -105,6 +108,12 @@ function routeTable(index: number, kind: string) {
   if (!item || !['archive', 'sales'].includes(kind)) return
   emit('table', kind as 'archive' | 'sales' | 'production' | 'guide', item.file); remove(index)
 }
+function applyBatchOrigin(origin: FactoryOrigin) {
+  for (const [index, file] of files.value.entries()) {
+    const row = inspected.value?.[index]
+    if (!row || ['new', 'replacement'].includes(row.action)) file.origin = origin
+  }
+}
 async function submit() {
   if (!inspected.value || !valid.value || (invalid.value && !skipInvalid.value)) return
   busy.value = true; error.value = ''
@@ -112,7 +121,12 @@ async function submit() {
   const selected = files.value.filter((_, i) => ['new', 'replacement'].includes(inspected.value![i]!.action))
   try {
     const indices = files.value.flatMap((item, index) => selected.includes(item) ? [index] : [])
-    const job = await commitUpload(uploadId.value, indices, props.backend)
+    const origins: Record<number, FactoryOrigin> = {}
+    for (const i of indices) {
+      const picked = files.value[i]?.origin
+      if (picked && picked !== inspected.value[i]?.factory_origin) origins[i] = picked
+    }
+    const job = await commitUpload(uploadId.value, indices, props.backend, origins)
     rememberJob(job); emit('submitted', job)
     files.value = files.value.filter(f => { if (!selected.includes(f)) return true; if (f.thumbnail) URL.revokeObjectURL(f.thumbnail); return false })
     invalidate(); message.value = props.backend === 'deferred' ? '原图已提交到任务，尚未进入图库。配置 AI 后可在下方继续分类。' : '任务已提交。有效 AI 建议生成后自动入库，可在下方查看进度。'
@@ -158,8 +172,22 @@ onUnmounted(() => {
     </div>
     <div v-if="files.length" class="media-queue"><div class="queue-heading"><h4>本批资料 <span class="meta">{{ files.length }} 个文件 · {{ fileSizeLabel(totalBytes) }}</span></h4><button class="text-button" :disabled="busy" @click="clear">清空</button></div>
       <ul><li v-for="(item, index) in files" :key="item.key"><img v-if="item.thumbnail" :src="item.thumbnail" alt="" class="queue-thumb" /><span v-else class="queue-file-icon" aria-hidden="true">文档</span><div class="queue-file"><strong>{{ item.path }}</strong><small class="meta">{{ fileSizeLabel(item.file.size) }}</small><p v-if="fileProblems[index]" class="file-verdict gap-text">{{ fileProblems[index] }}</p><p v-if="inspected?.[index]" :class="['file-verdict', { 'gap-text': ['invalid', 'route'].includes(inspected[index]!.action) }]">{{ inspected[index]!.message }}</p></div>
-        <label v-if="factory" class="queue-code">关联款号 <input v-model="item.code" :disabled="busy" @input="invalidate" /></label>
+        <label v-if="factory && (!inspected || inspected[index]?.factory_origin)" class="queue-code">
+          款式来源
+          <select :value="item.origin || inspected?.[index]?.factory_origin || ''"
+            :disabled="busy || (!!inspected && !['new', 'replacement'].includes(inspected[index]!.action))"
+            @change="item.origin = (($event.target as HTMLSelectElement).value as FactoryOrigin) || undefined">
+            <option v-if="!inspected" value="">沿用已有来源（新款默认本厂）</option>
+            <option v-for="origin in factoryOrigins" :key="origin">{{ origin }}</option>
+          </select>
+        </label>
+        <label v-if="factory" class="queue-code">关联款号 <input v-model="item.code" :disabled="busy" @input="item.origin = undefined; invalidate()" /></label>
         <button v-if="inspected?.[index]?.action === 'route'" class="btn small" :disabled="busy" @click="routeTable(index, inspected[index]!.kind)">转到{{ ({ archive: '档案', sales: '订单数据', production: '生产数据', guide: '款式指示书' } as Record<string, string>)[inspected[index]!.kind] || '表格' }}预览</button><button class="text-button" :disabled="busy" :aria-label="`移除 ${item.path}`" @click="remove(index)">移除</button></li></ul>
+      <div v-if="factory && files.length && (!inspected || valid)" class="toolbar" role="group" aria-label="整批款式来源">
+        <span>本批款式来源</span>
+        <button v-for="origin in factoryOrigins" :key="origin" class="btn small" :disabled="busy"
+          @click="applyBatchOrigin(origin)">统一设为{{ origin }}</button>
+      </div>
       <p v-if="inspected" class="workspace-notice">可导入 {{ valid }} 个，已有相同图片 {{ unchanged }} 个，需处理 {{ invalid }} 个。{{ factory ? '替换图识别成功后生效，原图和人工标签会保留。' : '' }}</p>
       <label v-if="inspected && invalid && valid" class="acknowledge"><input v-model="skipInvalid" type="checkbox" /> 只提交可导入的 {{ valid }} 个，其余保留在清单中</label>
       <div class="toolbar preview-actions"><button v-if="!inspected" class="btn primary" :disabled="busy || blocked || offline" @click="inspect">{{ busy ? phase === 'uploading' ? '正在上传文件…' : '正在检查文件…' : uploadId ? '继续上传并检查' : '上传并检查文件' }}</button><template v-else><button class="btn primary" :disabled="busy || offline || !valid || (!!invalid && !skipInvalid)" @click="submit">{{ busy ? '正在提交…' : backend === 'deferred' ? `确认保存 ${valid} 个文件` : `开始识别 ${valid} 个文件` }}</button><button class="btn" :disabled="busy || offline || blocked" @click="inspect">重新检查</button></template><span class="meta">{{ backend === 'deferred' ? '先保留原图，AI 分类前不进入图库' : '检查文件不调用 AI，确认后才开始识别' }}</span></div>

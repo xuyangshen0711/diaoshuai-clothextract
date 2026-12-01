@@ -38,6 +38,7 @@ from src import catalog as catalog_store, import_jobs, media_deletion  # noqa: E
 from src.extract.office import IMAGE_SUFFIXES, SUPPORTED_SUFFIXES  # noqa: E402
 from src.index.embeddings import build_index, get_embedding_backend  # noqa: E402
 from src.factory.archive import import_archive  # noqa: E402
+from src.factory.origins import FactoryOrigin, factory_origin
 from src.factory.codes import parse_style_code  # noqa: E402
 from src.factory.context import reset_search_blobs  # noqa: E402
 from src.factory.library import (  # noqa: E402
@@ -502,6 +503,7 @@ def catalog(
     tag_origin: Literal["ai", "manual"] | None = None,
     batch: str | None = None,
     source_category: str | None = None,
+    factory_origin_filter: FactoryOrigin | None = Query(default=None, alias="factory_origin"),
     sort: str | None = None,
 ) -> dict[str, Any]:
     with loaded_environment():
@@ -514,6 +516,9 @@ def catalog(
         # A reference image with a style code can still use archive search text.
         # Keep that behavior; only skip the archive when no candidate has a code.
         index = load_index(include_facets=False) if any(record.style_code for record in records) else FactoryIndex()
+        if factory_origin_filter:
+            records = [r for r in records if r.source_category == "本厂产品"
+                       and factory_origin(r.style_code, index.purchased) == factory_origin_filter]
         indexed = perf_counter()
         token = prime_search(index)
         try:
@@ -686,6 +691,7 @@ def start_import_job(
     backend: Literal["openai", "mock", "deepseek", "deferred"] = "openai",
     source_categories: list[str] | None = Form(default=None),
     style_codes: list[str] | None = Form(default=None),
+    factory_origins: list[FactoryOrigin | Literal[""]] | None = Form(default=None),
 ):
     if backend == "openai" and not has_openai_key():
         raise HTTPException(status_code=400, detail="请先在本地配置 OPENAI_API_KEY")
@@ -718,6 +724,11 @@ def start_import_job(
             if not parsed or parsed.suffix:
                 raise HTTPException(422, "请填写有效的关联款号，例如 516083 或 581188*6")
             codes[index] = parsed.base
+    try:
+        origins = import_jobs.upload_origin_assignments(names, categories, codes,
+            [v or None for v in factory_origins] if factory_origins else None)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
     job_id = uuid4().hex
     folder = catalog_store.RAW_DIR / "batches" / job_id
     folder.mkdir(parents=True, exist_ok=True)
@@ -736,7 +747,7 @@ def start_import_job(
             shutil.copyfileobj(upload.file, out)
         paths.append(dest)
     job = import_jobs.create_import(paths, backend, job_id, source_categories=categories,
-                                    display_names=names, style_codes=codes)
+                                    display_names=names, style_codes=codes, factory_origins=origins)
     import_jobs.submit_job(job_id)
     return import_jobs.public_job(job)
 

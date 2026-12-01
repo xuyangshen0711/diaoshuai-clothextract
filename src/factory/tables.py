@@ -30,6 +30,7 @@ VARIANT_COLUMNS_MYSQL = {
 }
 
 FACTORY_SCHEMA = """
+CREATE TABLE IF NOT EXISTS factory_purchased_styles (style_code TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS style_variants (
     variant_code TEXT PRIMARY KEY,
     style_code TEXT NOT NULL,

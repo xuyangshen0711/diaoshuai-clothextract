@@ -496,6 +496,7 @@ CREATE TABLE IF NOT EXISTS media_cleanup (
 """
 
 MYSQL_FACTORY_SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS factory_purchased_styles (style_code VARCHAR(128) PRIMARY KEY) {TABLE_OPTIONS};
 CREATE TABLE IF NOT EXISTS style_variants (
     seq BIGINT NOT NULL AUTO_INCREMENT,
     variant_code VARCHAR(128) NOT NULL,

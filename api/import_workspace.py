@@ -15,6 +15,7 @@ from PIL import Image
 from pydantic import BaseModel, Field
 
 from src import catalog, import_jobs, storage
+from src.factory.origins import FactoryOrigin, existing_style_codes, factory_origin, origin_code, purchased_styles, set_factory_origins
 from src.factory.codes import image_style_code, parse_style_code
 from src.factory.excel_io import KIND_LABELS, workbook_table_kind
 from src.factory.import_workspace import confirm_table, history, preview_table, replan_table, workspace
@@ -29,6 +30,25 @@ def get_workspace(status: str = Query("missing", pattern="^(all|missing|image|ar
                   q: str = "", page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100),
                   verify_remote: bool = True):
     return workspace(status, q, page, page_size, verify_remote=verify_remote)
+
+
+class FactoryOriginUpdate(BaseModel):
+    style_codes: list[str] = Field(min_length=1, max_length=10000)
+    origin: FactoryOrigin
+
+
+@router.patch("/factory-origin")
+def update_factory_origin(body: FactoryOriginUpdate):
+    try:
+        codes = sorted({origin_code(value) for value in body.style_codes})
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    with catalog._database() as conn:
+        missing = set(codes) - existing_style_codes(conn, codes)
+        if missing:
+            raise HTTPException(409, f"款号已不存在，请刷新清单：{'、'.join(sorted(missing)[:6])}")
+        set_factory_origins(conn, dict.fromkeys(codes, body.origin))
+    return {"count": len(codes), "factory_origin": body.origin}
 
 
 @router.get("/table-history")
@@ -162,6 +182,7 @@ def inspect_files(files: list[UploadFile] = File(...), category: str = Form(...)
 
 def inspect_paths(entries, category):
     with catalog.read_database() as conn:
+        purchased = purchased_styles(conn) if category == "本厂产品" else frozenset()
         images = own_factory_images(conn)
         known = {r[0] for table in ("style_variants", "style_sales", "style_order_lines")
                  for r in conn.execute(f"SELECT DISTINCT style_code FROM {table}")}
@@ -186,6 +207,7 @@ def inspect_paths(entries, category):
                     if parsed and not parsed.suffix:
                         code = parsed.base
                     item["style_code"] = code
+                    item["factory_origin"] = factory_origin(code, purchased)
                     if not parsed or parsed.suffix:
                         item.update(action="invalid", message="请填写有效的关联款号，例如 516083 或 581188*6")
                     elif code in seen:

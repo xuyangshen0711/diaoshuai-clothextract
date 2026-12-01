@@ -12,6 +12,7 @@ from src import catalog
 from src.db import insert_order, is_mysql
 from src.factory.codes import OWN_CUSTOMER, parse_style_code
 from src.factory.colors import COLOR_FAMILIES, classify_color
+from src.factory.origins import factory_origin, purchased_styles
 from src.factory.context import set_search_blobs
 from src.factory.excel_io import as_number
 from src.factory.periods import normalize_period, period_in_range, period_label
@@ -74,6 +75,8 @@ class FactoryIndex:
     orders: dict[str, list[OrderView]] = field(default_factory=dict)
     facets: dict[str, list[str]] = field(default_factory=dict)
     _search_blobs: dict[str, dict[str, str]] | None = field(default=None, repr=False, compare=False)
+
+    purchased: frozenset[str] = field(default_factory=frozenset)
 
     def categories(self, style_code: str) -> list[str]:
         rows = self.variants.get(style_code) or []
@@ -179,7 +182,7 @@ def _factory_stamp(conn) -> tuple:
             "(SELECT COALESCE(MAX(updated_at), '') FROM style_order_lines), "
             "(SELECT COALESCE(SUM(quantity), 0) FROM style_order_lines)"
         ).fetchone()
-        return (catalog._db_identity(conn), *(row[i] for i in range(9)))
+        return (catalog._db_identity(conn), *(row[i] for i in range(9)), purchased_styles(conn))
     row = conn.execute(
         "SELECT "
         "(SELECT COUNT(*) FROM style_variants), "
@@ -195,7 +198,7 @@ def _factory_stamp(conn) -> tuple:
         "(SELECT COALESCE(ROUND(SUM(amount), 2), 0) FROM style_order_lines), "
         "(SELECT COALESCE(MAX(updated_at), '') FROM style_order_lines)"
     ).fetchone()
-    return (catalog._db_identity(conn), *(row[i] for i in range(12)))
+    return (catalog._db_identity(conn), *(row[i] for i in range(12)), purchased_styles(conn))
 
 
 def _fresh_mysql_factory_snapshot(conn) -> FactoryIndex | None:
@@ -253,7 +256,7 @@ def _build_search_blobs(index: FactoryIndex) -> dict[str, dict[str, str]]:
 
 
 def _materialize_full_index(conn) -> FactoryIndex:
-    index = FactoryIndex()
+    index = FactoryIndex(purchased=purchased_styles(conn))
     _load_variants(conn, index)
     rows = list(conn.execute(
         "SELECT order_no, variant_code, style_code, customer, customer_style_code, color, size_label, "
@@ -318,7 +321,7 @@ def load_style_index(style_code: str, *, conn=None) -> FactoryIndex:
     fast = _fresh_mysql_factory_snapshot(conn)
     if fast is not None:
         return FactoryIndex(
-            variants={code: list(fast.variants.get(code, ()))},
+            purchased=fast.purchased, variants={code: list(fast.variants.get(code, ()))},
             sales={code: list(fast.sales.get(code, ()))},
             orders={code: list(fast.orders.get(code, ()))},
         )
@@ -329,14 +332,14 @@ def load_style_index(style_code: str, *, conn=None) -> FactoryIndex:
         if cached is not None and cached[0] == stamp:
             full = cached[3]
             return FactoryIndex(
-                variants={code: list(full.variants.get(code, ()))},
+                purchased=full.purchased, variants={code: list(full.variants.get(code, ()))},
                 sales={code: list(full.sales.get(code, ()))},
                 orders={code: list(full.orders.get(code, ()))},
             )
         from src.factory.sales_policy import counted_from_rows
 
         dialect = "mysql" if is_mysql(rconn) else "sqlite"
-        index = FactoryIndex()
+        index = FactoryIndex(purchased=purchased_styles(rconn))
         for row in rconn.execute(
             "SELECT style_code, variant_code, customer, season, needle, series, category, material, "
             "design_code, designer, craftsman, subcategory, colors_json, sizes_json "
@@ -634,6 +637,7 @@ def card_fields(record: ImageRecord, index: FactoryIndex, *, order_index: Factor
     rows = index.variants.get(record.style_code) or [] if record.style_code else []
     return {
         "source_category": record.source_category,
+        "factory_origin": factory_origin(record.style_code, index.purchased) if record.source_category == "本厂产品" else None,
         "style_code": record.style_code,
         "library_category": placement.label,
         "category_level1": placement.level1,

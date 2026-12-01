@@ -653,7 +653,7 @@ defineExpose({ reset })
       <article v-else-if="report" class="analytics-report yarn-report" aria-label="纱线与色卡表预览">
         <header class="analytics-report-head">
           <div>
-            <h2>本厂纱线与色卡统计表</h2>
+            <h2>纱线与色卡统计表 · 本厂＋外采</h2>
             <p>
               {{ report.scope.window_label }} · {{ report.scope.season_label }}
               <template v-if="compareEnabled"> · 对比基期：{{ report.scope.compare_label }}</template>

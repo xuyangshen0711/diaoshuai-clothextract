@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 from api.import_workspace import inspect_paths
 from src import catalog, import_jobs
 from src.extract.office import SUPPORTED_SUFFIXES, IMAGE_SUFFIXES
+from src.factory.origins import FactoryOrigin
 from src.factory.codes import parse_style_code
 from src.schema import coerce_source_category
 from src.tag.tagger import has_deepseek_key, has_openai_key
@@ -73,6 +74,7 @@ class UploadPlan(BaseModel):
 
 
 class CommitPlan(BaseModel):
+    factory_origins: dict[int, FactoryOrigin] = Field(default_factory=dict)
     indices: list[int] = Field(min_length=1, max_length=1000)
     backend: Literal['openai', 'deepseek', 'mock', 'deferred']
 
@@ -262,7 +264,10 @@ def commit_upload(identifier: str, plan: CommitPlan):
             raise HTTPException(400, '所选 AI 服务尚未配置，请选择可用服务。')
         if len(set(plan.indices)) != len(plan.indices):
             raise HTTPException(422, '同一文件不能重复提交。')
-        entries = _entries(identifier, data, sorted(plan.indices))
+        selected = sorted(plan.indices)
+        if plan.factory_origins.keys() - set(selected):
+            raise HTTPException(422, "只能为已选文件设置款式来源")
+        entries = _entries(identifier, data, selected)
         codes = []
         for path, name, code in entries:
             if data['category'] == '本厂产品' and path.suffix.lower() in IMAGE_SUFFIXES and code is not None:
@@ -271,8 +276,15 @@ def commit_upload(identifier: str, plan: CommitPlan):
                     raise HTTPException(422, '请填写有效的关联款号。')
                 code = parsed.base
             codes.append(code or '')
+        names = [name for _, name, _ in entries]
+        categories = [data['category']] * len(entries)
+        try:
+            origins = import_jobs.upload_origin_assignments(names, categories, codes,
+                [plan.factory_origins.get(i) for i in selected])
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
         job = import_jobs.create_import([e[0] for e in entries], plan.backend, identifier,
-            source_categories=[data['category']] * len(entries), display_names=[e[1] for e in entries], style_codes=codes)
+            source_categories=categories, display_names=names, style_codes=codes, factory_origins=origins)
         import_jobs.submit_job(identifier)
         data['committed'] = True
         _write(identifier, data)

@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from src import catalog, storage
 from src.factory.archive import archive_db_fields, parse_archive_rows, write_archive
+from src.factory.origins import factory_origin, purchased_styles
 from src.factory.codes import parse_style_code
 from src.factory.excel_io import (cell_at, column_index, find_header, load_sheet_rows, parse_number,
                                  plain_text, sheet_headers, table_kind_from_headers)
@@ -29,6 +30,7 @@ def completeness(
     verify_remote: bool = True,
     archives: set[str] | None = None,
     sales: set[str] | None = None,
+    extra_codes: set[str] | None = None,
 ) -> list[dict]:
     if archives is None:
         archives = {r[0] for r in conn.execute("SELECT DISTINCT style_code FROM style_variants")}
@@ -45,7 +47,7 @@ def completeness(
             if record.image_path and (storage.is_remote(record.image_path) or Path(record.image_path).is_file())
         }
     result = []
-    for code in sorted(archives | sales | set(images)):
+    for code in sorted(archives | sales | set(images) | (extra_codes or set())):
         record = images.get(code)
         has_image = bool(record and record.image_path in available)
         missing = []
@@ -59,13 +61,24 @@ def completeness(
     return result
 
 
+def _other_workspace_codes(conn):
+    return {row[0] for row in conn.execute(
+        "SELECT style_code FROM style_stock_lines UNION SELECT style_code FROM style_production "
+        "UNION SELECT style_code FROM style_design_guide") if row[0]}
+
+
 def workspace(status="missing", query="", page=1, page_size=20, *, verify_remote: bool = True) -> dict:
     if not verify_remote:
         from src.factory.library import load_index
 
         idx = load_index()
+        purchased = idx.purchased
         archives = set(idx.variants)
         sales = set(idx.sales) | set(idx.orders)
+        others = set()
+        if status == "all":
+            with catalog.read_database() as conn:
+                others = _other_workspace_codes(conn)
         images: dict = {}
         for rec in catalog.load_catalog():
             if rec.source_category == "本厂产品" and rec.style_code and rec.review_status != "rejected":
@@ -76,7 +89,7 @@ def workspace(status="missing", query="", page=1, page_size=20, *, verify_remote
             if rec.image_path and (storage.is_remote(rec.image_path) or Path(rec.image_path).is_file())
         }
         items = []
-        for code in sorted(archives | sales | set(images)):
+        for code in sorted(archives | sales | set(images) | others):
             rec = images.get(code)
             has_image = bool(rec and rec.image_path in available)
             missing = []
@@ -96,7 +109,9 @@ def workspace(status="missing", query="", page=1, page_size=20, *, verify_remote
         policy = {"reference_rows": 0, "reference_quantity": 0, "note": ""}
     else:
         with catalog.read_database() as conn:
-            items = completeness(conn, verify_remote=True)
+            purchased = purchased_styles(conn)
+            others = _other_workspace_codes(conn) if status == "all" else None
+            items = completeness(conn, verify_remote=True, extra_codes=others)
             policy = policy_summary(conn)
     counts = {"styles": len(items), "missing_images": sum(not r["has_image"] for r in items),
               "missing_archives": sum(not r["has_archive"] for r in items),
@@ -107,7 +122,10 @@ def workspace(status="missing", query="", page=1, page_size=20, *, verify_remote
         (status == "image" and not r["has_image"]) or
         (status == "archive" and not r["has_archive"]) or (status == "no_sales" and not r["has_sales"]))]
     offset = (page - 1) * page_size
-    return {"counts": counts, "items": filtered[offset:offset + page_size], "total": len(filtered),
+    rows = filtered[offset:offset + page_size]
+    for row in rows:
+        row["factory_origin"] = factory_origin(row["style_code"], purchased)
+    return {"counts": counts, "items": rows, "total": len(filtered),
             "page": page, "page_size": page_size, "sales_policy": policy}
 
 

@@ -815,7 +815,7 @@ def render_yarn_workbook(
     align_right = Alignment(horizontal="right", vertical="center")
 
     meta_text = (
-        f"统计范围：{scope['window_label']} ｜ "
+        f"款式来源：本厂＋外采 ｜ 统计范围：{scope['window_label']} ｜ "
         f"订单年度/季节：{scope['season_label']} ｜ "
         f"对比基准：{scope['compare_label']}"
     )

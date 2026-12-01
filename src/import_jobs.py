@@ -19,8 +19,9 @@ from src.db import MYSQL_IMPORT_JOBS, insert_order, is_mysql, json_extract, on_c
 from src.images import warm_thumbnail_from_local
 from src.import_scheduler import ImageQueue
 from src import storage
-from src.extract.office import extract_from_file
+from src.extract.office import IMAGE_SUFFIXES, extract_from_file
 from src.factory.codes import image_style_code
+from src.factory.origins import FactoryOrigin, origin_code, set_factory_origins
 from src.factory.excel_io import KIND_LABELS, workbook_table_kind
 from src.factory.tables import find_own_factory
 from src.schema import UNCLASSIFIED_SOURCE, ImageRecord
@@ -146,8 +147,26 @@ def _base(kind, backend, name, job_id=None):
             "elapsed": 0, "message": "等待处理"}
 
 
+def upload_origin_assignments(names, categories, codes, origins) -> dict[str, FactoryOrigin]:
+    if origins is None:
+        return {}
+    if len(origins) != len(names):
+        raise ValueError("每张图片的来源必须与文件对应")
+    assignments = {}
+    for name, category, code, origin in zip(names, categories, codes, origins):
+        if origin is None:
+            continue
+        if category != "本厂产品" or Path(name).suffix.lower() not in IMAGE_SUFFIXES:
+            raise ValueError("只有本厂产品图片可以设置款式来源")
+        key = origin_code(code or image_style_code(name))
+        if key in assignments and assignments[key] != origin:
+            raise ValueError("同一款号只能选择一个来源")
+        assignments[key] = origin
+    return assignments
+
+
 def create_import(files: list[Path], backend: str, job_id=None, source_categories=None, display_names=None,
-                  *, style_codes=None):
+                  *, style_codes=None, factory_origins: dict[str, FactoryOrigin] | None = None):
     names = list(display_names or [p.name for p in files])
     if source_categories is not None and len(list(source_categories)) != len(files):
         raise ValueError("每个文件都要有对应的资料大类")
@@ -165,6 +184,8 @@ def create_import(files: list[Path], backend: str, job_id=None, source_categorie
     } for path, name, category, code in zip(files, names, categories, codes)]
     with mutation_lock, catalog._database() as conn:
         _table(conn)
+        if factory_origins:
+            set_factory_origins(conn, factory_origins)
         _put(conn, job)
     return job
 

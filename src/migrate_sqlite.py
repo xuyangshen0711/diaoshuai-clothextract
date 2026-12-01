@@ -25,6 +25,7 @@ _COPY_ORDER = (
     "review_events",
     "import_jobs",
     "style_variants",
+    "factory_purchased_styles",
     "style_sales",
     "style_order_lines",
     "garment_categories",
@@ -66,7 +67,7 @@ def copy_sqlite_to_mysql(sqlite_path: Path, mysql: MySQLConnection, *, replace: 
     if replace:
         mysql.execute("SET FOREIGN_KEY_CHECKS=0")
         for table in (
-            "review_events", "import_jobs", "style_order_lines", "style_sales", "style_variants",
+            "review_events", "import_jobs", "style_order_lines", "style_sales", "style_variants", "factory_purchased_styles",
             "category_synonyms", "garment_categories", "records", "migrations",
         ):
             mysql.execute(f"TRUNCATE TABLE {table}")

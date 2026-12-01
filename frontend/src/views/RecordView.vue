@@ -245,7 +245,7 @@ async function changeCategory(event: Event) {
     <div class="record-topline">
     <div class="record-breadcrumb">
       <RouterLink :to="back">← 返回图库</RouterLink><span>/</span
-      ><span>{{ item.source_category || '未分类' }}</span
+      ><span>{{ item.source_category || '未分类' }}{{ ownFactory ? ' / ' + (item.factory_origin || '本厂') : '' }}</span
       ><span>/</span><span>{{ item.style_code || (ownFactory ? productName : (item.library_category || tags.品类).split('>').at(-1)) }}</span>
     </div>
     <nav v-if="!ownFactory && neighborIds.length > 1" class="record-neighbors" aria-label="同批资料浏览"><button type="button" aria-label="同批资料，上一款" :disabled="neighborPosition <= 0" @click="navigateNeighbor(-1)"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m12 4-6 6 6 6" /></svg></button><button type="button" aria-label="同批资料，下一款" :disabled="neighborPosition < 0 || neighborPosition >= neighborIds.length - 1" @click="navigateNeighbor(1)"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m8 4 6 6-6 6" /></svg></button></nav>

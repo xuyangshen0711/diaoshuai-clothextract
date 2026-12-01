@@ -169,8 +169,8 @@ function groupCells(row: SeasonGroupRow) {
       <div v-if="report" class="analytics-export season-export-bar">
         <p v-if="changed">筛选条件已调整，请重新点击「生成季度款式分析」后再导出。</p>
         <div v-else class="season-export-desc">
-          <p><strong>日常跟踪（3表）</strong>：市场款号订补情况、单款销售周期、订单与备单的对比（高频使用、导出快）。</p>
-          <p><strong>季度复盘（6表）</strong>：按品类/按材质等级表（带高清图）、材质与品类对比、纱线颜色、设计师工艺师。</p>
+          <p><strong>日常跟踪（3表）· 本厂＋外采</strong>：市场款号订补情况、单款销售周期、订单与备单的对比（高频使用、导出快）。</p>
+          <p><strong>季度复盘（6表）· 仅本厂</strong>：按品类/按材质等级表（带高清图）、材质与品类对比、纱线颜色、设计师工艺师。</p>
         </div>
         <div class="season-export-actions">
           <button type="button" class="analytics-primary" :disabled="downloading || preparing || changed" @click="download('tracking')">{{ downloadingScope === 'tracking' ? '正在导出日常跟踪…' : '导出日常跟踪（3表）' }}</button>
@@ -184,7 +184,7 @@ function groupCells(row: SeasonGroupRow) {
 
       <article v-if="report" class="analytics-report season-report" aria-label="季度款式分析预览">
         <header class="analytics-report-head">
-          <div><h2>季度款式分析</h2><p>{{ report.scope.seasons.join('、') }} · 截止 {{ report.scope.cutoff || '—' }}</p></div>
+          <div><h2>季度款式复盘 · 仅本厂</h2><p>{{ report.scope.seasons.join('、') }} · 截止 {{ report.scope.cutoff || '—' }}</p></div>
           <span v-if="report.scope.include_brand">市场款 {{ report.overview.market_sku }} + 品牌专款 {{ report.overview.brand_sku }}</span>
           <span v-else>仅市场款 {{ report.overview.market_sku }}（已排除 {{ report.overview.excluded_brand_sku }} 款品牌专款）</span>
         </header>
