@@ -480,6 +480,7 @@ export type ImportJob = {
   message: string
   errors: { name: string; message: string }[]
   skipped?: number
+  duplicate_examples?: { file: string; original: ExternalImageMatch }[]
   source_categories?: string[]
 }
 
@@ -525,11 +526,12 @@ export async function transferUpload(id: string, files: UploadEntry[], progress:
   }
 }
 export function inspectUpload(id: string) {
-  return request<{ items: InspectedFile[] }>(`/api/import/uploads/${id}/inspect`, { method: 'POST' })
+  return request<{ items: InspectedFile[]; unindexed_external_images?: number }>(`/api/import/uploads/${id}/inspect`, { method: 'POST' })
 }
-export function commitUpload(id: string, indices: number[], backend: string, factoryOrigins?: Record<number, FactoryOrigin>) {
+export function commitUpload(id: string, indices: number[], backend: string,
+  factoryOrigins?: Record<number, FactoryOrigin>, keepCrossSourceIndices: number[] = []) {
   return request<ImportJob>(`/api/import/uploads/${id}/commit`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ indices, backend, factory_origins: factoryOrigins }) })
+    body: JSON.stringify({ indices, backend, factory_origins: factoryOrigins, keep_cross_source_indices: keepCrossSourceIndices }) })
 }
 
 type DeletionResult = { deleted: number; cleanup_pending: number }
@@ -764,7 +766,8 @@ export type SalesImportImpact = {
   retained_rows: number; summaries_deactivated: number; summaries_reactivated: number
   orders: ImportMetricChange; counted: ImportMetricChange
 }
-export type InspectedFile = { factory_origin?: FactoryOrigin; name: string; kind: string; action: string; style_code: string; message: string; width?: number; height?: number }
+export type ExternalImageMatch = { id: string; name: string; category: string }
+export type InspectedFile = { originals?: ExternalImageMatch[]; factory_origin?: FactoryOrigin; name: string; kind: string; action: string; style_code: string; message: string; width?: number; height?: number }
 export function setFactoryOrigin(styleCodes: string[], origin: FactoryOrigin) {
   return request<{ count: number; factory_origin: FactoryOrigin }>('/api/import/factory-origin', {
     method: 'PATCH', headers: { 'Content-Type': 'application/json' },
@@ -795,7 +798,7 @@ export function inspectImport(files: { file: File; name: string; styleCode?: str
     if (hasStyleCodes) body.append('style_codes', item.styleCode ?? '')
   })
   body.append('category', category)
-  return request<{ items: InspectedFile[] }>('/api/import/inspect', { method: 'POST', body })
+  return request<{ items: InspectedFile[]; unindexed_external_images?: number }>('/api/import/inspect', { method: 'POST', body })
 }
 export function classifyBatch(backend: string, batch_id: string) {
   return request<ImportJob>('/api/tag/jobs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ backend, batch_id, overwrite: false }) })

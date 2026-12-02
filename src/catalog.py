@@ -15,6 +15,7 @@ import threading
 import time
 from typing import Any, Iterable
 
+from src import external_image_index
 from src.db import (
     MYSQL_CORE_SCHEMA,
     MYSQL_IMPORT_JOBS,
@@ -67,6 +68,12 @@ _SQLITE_CORE = """
         payload TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS records_review_status ON records(review_status);
+    CREATE TABLE IF NOT EXISTS external_image_digests (
+        record_id TEXT PRIMARY KEY REFERENCES records(id) ON DELETE CASCADE,
+        image_path TEXT NOT NULL,
+        sha256 TEXT
+    );
+    CREATE INDEX IF NOT EXISTS external_image_sha256 ON external_image_digests(sha256, record_id);
     CREATE TABLE IF NOT EXISTS review_events (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         record_id TEXT NOT NULL REFERENCES records(id),
@@ -197,6 +204,7 @@ def _bootstrap_schema_and_migrations(conn) -> None:
     migrate_starred_styles(conn)
     migrate_record_labels(conn)
     _migrate_automatic_entry(conn)
+    external_image_index.seed_history(conn)
     conn.commit()
 
 
@@ -469,12 +477,13 @@ def update_tags(record_id: str, *, changes: dict, reset_fields: list[str], expec
     return record
 
 
-def _save(conn, record: ImageRecord, action: str | None = None, actor="", note="") -> int:
+def _save(conn, record: ImageRecord, action: str | None = None, actor="", note="", *, image_digest=None) -> int:
     lock = " FOR UPDATE" if is_mysql(conn) else ""
     row = conn.execute("SELECT payload FROM records WHERE id=?" + lock, (record.id,)).fetchone()
     previous = ImageRecord.model_validate_json(row[0]) if row else None
     if previous is None and record.revision != 0:
         raise CatalogConflict("记录已不存在，请刷新")
+    local_ref = record.image_path
     publish_record(record)
     if previous and previous.model_dump(exclude={"revision"}) == record.model_dump(exclude={"revision"}):
         return previous.revision
@@ -495,8 +504,9 @@ def _save(conn, record: ImageRecord, action: str | None = None, actor="", note="
         + on_conflict_update("id", ["image_path", "review_status", "revision", "payload"]),
         (stored.id, stored.image_path, stored.review_status, stored.revision, stored.model_dump_json()),
     )
-    _event(conn, stored, action or ("classification_proposed" if previous else "record_created"),
-           actor, note, previous.model_dump() if previous else None)
+    before = previous.model_dump() if previous else None
+    external_image_index.sync_record(conn, stored, before or {}, local_ref, image_digest)
+    _event(conn, stored, action or ("classification_proposed" if previous else "record_created"), actor, note, before)
     return stored.revision
 
 
@@ -732,6 +742,7 @@ def assign_source_category_report(
         raise ValueError("请选择要修改的图片")
 
     updated: list[ImageRecord] = []
+    pending_digests = []
     skipped_conflicts: list[dict[str, str]] = []
     unchanged_count = 0
 
@@ -850,10 +861,14 @@ def assign_source_category_report(
                     ))
                 conn.executemany(upsert_sql, rec_params)
                 conn.executemany(event_sql, evt_params)
+                for record, before, _ in batch:
+                    if external_image_index.sync_record(conn, record, before, before["image_path"]):
+                        pending_digests.append(record.id)
 
     return {
         "updated": updated,
         "moved_count": len(mutations),
+        "pending_digests": pending_digests,
         "unchanged_count": unchanged_count,
         "skipped_conflicts": skipped_conflicts,
     }

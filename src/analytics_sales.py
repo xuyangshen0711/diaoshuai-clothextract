@@ -41,10 +41,10 @@ from src.factory.season_rules import (
 )
 from src.garment_structure import SMALL_FLOWER, Structure, eligible, garment_structure
 from src.images import cover_path, image_version, original_data_url
-from src.schema import STYLE, ImageRecord
+from src.schema import EXTERNAL_SOURCE_CATEGORIES, STYLE, ImageRecord
 from src.tag.tagger import sales_evidence_tags
 
-EXTERNAL_SOURCES: tuple[str, ...] = ("网图趋势", "品牌资料包", "市调拍照")
+EXTERNAL_SOURCES = EXTERNAL_SOURCE_CATEGORIES
 STYLE_FILTER_OPTIONS: tuple[str, ...] = tuple(v for v in STYLE if v != "其他")
 BUSY_PATTERNS: set[str] = {"花卉", "迷彩", "抽象/泼墨", "动物纹", "混合图案"}
 BUSY_DESC_KEYWORDS: tuple[str, ...] = (

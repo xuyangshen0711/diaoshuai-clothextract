@@ -12,6 +12,8 @@ type Queued = { origin?: FactoryOrigin; key: number; file: File; path: string; c
 const files = ref<Queued[]>([])
 const category = ref(props.factory ? '本厂产品' : '网图趋势')
 const inspected = ref<InspectedFile[] | null>(null)
+const keepCrossSource = ref<number[]>([])
+const unindexed = ref(0)
 const busy = ref(false)
 const dragging = ref(false)
 const error = ref('')
@@ -39,10 +41,19 @@ const picker = ref<HTMLInputElement | null>(null)
 const folder = ref<HTMLInputElement | null>(null)
 let key = 0
 const accepted = /\.(pdf|pptx|xlsx|xlsm|png|jpe?g|webp|gif|bmp|tiff?)$/i
-const valid = computed(() => inspected.value?.filter(f => ['new', 'replacement'].includes(f.action)).length || 0)
+const selectedIndices = computed(() => {
+  const keep = new Set(keepCrossSource.value)
+  return (inspected.value || []).flatMap((row, i) => {
+    const selected = ['new', 'replacement'].includes(row.action) || (row.action === 'cross_source' && keep.has(i))
+    return selected ? [i] : []
+  })
+})
+const valid = computed(() => selectedIndices.value.length)
+const skippedDuplicates = computed(() => (inspected.value || []).filter((row, i) =>
+  row.action === 'duplicate' || (row.action === 'cross_source' && !keepCrossSource.value.includes(i))).length)
 const invalid = computed(() => inspected.value?.filter(f => ['invalid', 'route'].includes(f.action)).length || 0)
 const unchanged = computed(() => inspected.value?.filter(f => f.action === 'unchanged').length || 0)
-function invalidate() { inspected.value = null; skipInvalid.value = false; uploadId.value = ''; uploadedBytes.value = 0; error.value = ''; currentFile.value = null }
+function invalidate() { inspected.value = null; keepCrossSource.value = []; unindexed.value = 0; skipInvalid.value = false; uploadId.value = ''; uploadedBytes.value = 0; error.value = ''; currentFile.value = null }
 watch(category, invalidate)
 watch(() => props.targetCode, () => { if (props.targetCode && files.value.length === 1) { files.value[0]!.code = props.targetCode; files.value[0]!.origin = undefined; invalidate() } })
 function add(values: File[]) {
@@ -73,7 +84,7 @@ function remove(index: number) { const file = files.value.splice(index, 1)[0]; i
 function clear() { while (files.value.length) remove(0) }
 async function inspect() {
   if (busy.value || blocked.value || offline.value) return
-  busy.value = true; error.value = ''; inspected.value = null
+  busy.value = true; error.value = ''; inspected.value = null; keepCrossSource.value = []; unindexed.value = 0
   phase.value = 'uploading'; slowUpload.value = false; lastProgress = Date.now()
   progressTimer = setInterval(() => { slowUpload.value = phase.value === 'uploading' && Date.now() - lastProgress > 20000 }, 5000)
   try {
@@ -92,7 +103,9 @@ async function inspect() {
     stopPresence(); stopPresence = undefined
     if (disposed) return
     phase.value = 'inspecting'
-    inspected.value = (await inspectUpload(uploadId.value)).items
+    const result = await inspectUpload(uploadId.value)
+    inspected.value = result.items
+    unindexed.value = result.unindexed_external_images || 0
     for (const [i, row] of inspected.value.entries()) {
       if (row.action === 'unchanged') files.value[i]!.origin = undefined
     }
@@ -118,18 +131,24 @@ async function submit() {
   if (!inspected.value || !valid.value || (invalid.value && !skipInvalid.value)) return
   busy.value = true; error.value = ''
   phase.value = 'submitting'
-  const selected = files.value.filter((_, i) => ['new', 'replacement'].includes(inspected.value![i]!.action))
+  const indices = selectedIndices.value
+  const skipped = skippedDuplicates.value
   try {
-    const indices = files.value.flatMap((item, index) => selected.includes(item) ? [index] : [])
     const origins: Record<number, FactoryOrigin> = {}
     for (const i of indices) {
       const picked = files.value[i]?.origin
       if (picked && picked !== inspected.value[i]?.factory_origin) origins[i] = picked
     }
-    const job = await commitUpload(uploadId.value, indices, props.backend, origins)
+    const job = await commitUpload(uploadId.value, indices, props.backend, origins, keepCrossSource.value)
     rememberJob(job); emit('submitted', job)
-    files.value = files.value.filter(f => { if (!selected.includes(f)) return true; if (f.thumbnail) URL.revokeObjectURL(f.thumbnail); return false })
+    const submitted = new Set(indices)
+    files.value = files.value.filter((f, i) => {
+      if (!submitted.has(i) && !['duplicate', 'cross_source'].includes(inspected.value![i]!.action)) return true
+      if (f.thumbnail) URL.revokeObjectURL(f.thumbnail)
+      return false
+    })
     invalidate(); message.value = props.backend === 'deferred' ? '原图已提交到任务，尚未进入图库。配置 AI 后可在下方继续分类。' : '任务已提交。有效 AI 建议生成后自动入库，可在下方查看进度。'
+    if (skipped) message.value += ` 已跳过 ${skipped} 张重复图片。`
     await refreshJobs()
   } catch (e) { error.value = e instanceof Error ? e.message : String(e) }
   finally { busy.value = false; phase.value = '' }
@@ -171,7 +190,14 @@ onUnmounted(() => {
       <p v-if="!busy && !inspected && uploadId" class="meta">网络正常后点击「继续上传并检查」，会接着传剩余部分。刷新或关闭页面后需要重新选择文件。</p>
     </div>
     <div v-if="files.length" class="media-queue"><div class="queue-heading"><h4>本批资料 <span class="meta">{{ files.length }} 个文件 · {{ fileSizeLabel(totalBytes) }}</span></h4><button class="text-button" :disabled="busy" @click="clear">清空</button></div>
-      <ul><li v-for="(item, index) in files" :key="item.key"><img v-if="item.thumbnail" :src="item.thumbnail" alt="" class="queue-thumb" /><span v-else class="queue-file-icon" aria-hidden="true">文档</span><div class="queue-file"><strong>{{ item.path }}</strong><small class="meta">{{ fileSizeLabel(item.file.size) }}</small><p v-if="fileProblems[index]" class="file-verdict gap-text">{{ fileProblems[index] }}</p><p v-if="inspected?.[index]" :class="['file-verdict', { 'gap-text': ['invalid', 'route'].includes(inspected[index]!.action) }]">{{ inspected[index]!.message }}</p></div>
+      <ul><li v-for="(item, index) in files" :key="item.key"><img v-if="item.thumbnail" :src="item.thumbnail" alt="" class="queue-thumb" /><span v-else class="queue-file-icon" aria-hidden="true">文档</span><div class="queue-file"><strong>{{ item.path }}</strong><small class="meta">{{ fileSizeLabel(item.file.size) }}</small><p v-if="fileProblems[index]" class="file-verdict gap-text">{{ fileProblems[index] }}</p><p v-if="inspected?.[index]" :class="['file-verdict', { 'gap-text': ['invalid', 'route'].includes(inspected[index]!.action) }]">{{ inspected[index]!.message }}</p>
+          <RouterLink v-for="original in inspected?.[index]?.originals" :key="original.id"
+            :to="{ name: 'record', params: { id: original.id } }" target="_blank" rel="noopener" class="duplicate-original">查看原图 · {{ original.category }} / {{ original.name }}</RouterLink>
+          <label v-if="inspected?.[index]?.action === 'cross_source'">
+            <input v-model="keepCrossSource" type="checkbox" :value="index" :disabled="busy" />
+            也保留在「{{ category }}」
+          </label>
+        </div>
         <label v-if="factory && (!inspected || inspected[index]?.factory_origin)" class="queue-code">
           款式来源
           <select :value="item.origin || inspected?.[index]?.factory_origin || ''"
@@ -188,7 +214,10 @@ onUnmounted(() => {
         <button v-for="origin in factoryOrigins" :key="origin" class="btn small" :disabled="busy"
           @click="applyBatchOrigin(origin)">统一设为{{ origin }}</button>
       </div>
-      <p v-if="inspected" class="workspace-notice">可导入 {{ valid }} 个，已有相同图片 {{ unchanged }} 个，需处理 {{ invalid }} 个。{{ factory ? '替换图识别成功后生效，原图和人工标签会保留。' : '' }}</p>
+      <p v-if="inspected && unindexed" class="workspace-notice" role="status">还有 {{ unindexed }} 张历史外部图片尚未完成查重索引，本次只比对已建索引的图片。</p>
+      <p v-if="inspected" class="workspace-notice">可导入 {{ valid }} 个，跳过相同图片 {{ unchanged + skippedDuplicates }} 个，需处理 {{ invalid }} 个。{{ factory ? '替换图识别成功后生效，原图和人工标签会保留。' : '' }}</p>
+      <button v-if="inspected && skippedDuplicates && !valid && !invalid" type="button" class="btn small" :disabled="busy"
+        @click="clear(); message = '已跳过重复图片。'">完成并跳过重复图片</button>
       <label v-if="inspected && invalid && valid" class="acknowledge"><input v-model="skipInvalid" type="checkbox" /> 只提交可导入的 {{ valid }} 个，其余保留在清单中</label>
       <div class="toolbar preview-actions"><button v-if="!inspected" class="btn primary" :disabled="busy || blocked || offline" @click="inspect">{{ busy ? phase === 'uploading' ? '正在上传文件…' : '正在检查文件…' : uploadId ? '继续上传并检查' : '上传并检查文件' }}</button><template v-else><button class="btn primary" :disabled="busy || offline || !valid || (!!invalid && !skipInvalid)" @click="submit">{{ busy ? '正在提交…' : backend === 'deferred' ? `确认保存 ${valid} 个文件` : `开始识别 ${valid} 个文件` }}</button><button class="btn" :disabled="busy || offline || blocked" @click="inspect">重新检查</button></template><span class="meta">{{ backend === 'deferred' ? '先保留原图，AI 分类前不进入图库' : '检查文件不调用 AI，确认后才开始识别' }}</span></div>
     </div>

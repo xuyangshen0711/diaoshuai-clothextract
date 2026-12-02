@@ -90,6 +90,7 @@ def test_oss_publish_serves_cdn_and_api_bytes(store):
 
 def test_upload_script_rewrites_existing_local_paths(store, monkeypatch):
     record = make_record(store, "shirt")
+    record.source_category = "网图趋势"
     catalog.save_catalog([record])
     assert not record.image_path.startswith("oss://")
     bucket = MemoryBucket()
@@ -101,6 +102,10 @@ def test_upload_script_rewrites_existing_local_paths(store, monkeypatch):
     assert stored.image_path.startswith("oss://")
     key = stored.image_path[len("oss://"):]
     assert storage.local_file(stored.image_path).read_bytes() == bucket.objects[key]
+    from src import external_image_index
+    digest = external_image_index.file_digest(Path(record.image_path))
+    with catalog.read_database() as db:
+        assert external_image_index.find_matches(db, [digest])[digest]["网图趋势"]["id"] == record.id
     health = TestClient(api.app).get("/api/health").json()
     assert health["storage"] == "oss"
     assert health["database"] == "sqlite"
@@ -152,7 +157,12 @@ def test_mysql_copy_json_and_upsert_when_server_is_local(store, monkeypatch):
     with pytest.raises(catalog.CatalogConflict):
         catalog.save_catalog([other])
 
+    from src import external_image_index
     from src.factory.origins import existing_style_codes, purchased_styles, set_factory_origins
+    external = make_record(store, "external-reference", "green")
+    external.source_category = "品牌资料包"
+    catalog.save_catalog([external])
+    external_hash = external_image_index.file_digest(Path(external.image_path))
     with catalog._database() as db:
         set_factory_origins(db, {"516083": "外采"})
 
@@ -172,6 +182,16 @@ def test_mysql_copy_json_and_upsert_when_server_is_local(store, monkeypatch):
     finally:
         conn.close()
     assert copied["records"] >= 1 and copied["factory_purchased_styles"] == 1
+    assert copied["external_image_digests"] == 1
+    with catalog._database() as db:
+        external_image_index.lock_digests(db, [external_hash])
+        hits = external_image_index.find_matches(db, [external_hash])
+        assert hits[external_hash]["品牌资料包"]["id"] == external.id
+        db.execute("DELETE FROM external_image_digests")
+        db.execute("DELETE FROM migrations WHERE name=?", (external_image_index._MIGRATION,))
+        external_image_index.seed_history(db)
+        assert external_image_index.pending_count(db) == 1
+    assert external_image_index.backfill()["indexed"] == 1
     with catalog._database() as db:
         assert existing_style_codes(db, ["516083", "999999"]) == {"516083"}
         assert purchased_styles(db) == {"516083"}
@@ -179,8 +199,8 @@ def test_mysql_copy_json_and_upsert_when_server_is_local(store, monkeypatch):
         set_factory_origins(db, {"516083": "本厂"})
         assert not purchased_styles(db)
     loaded = catalog.load_catalog()
-    assert loaded[0].style_code == "516083"
-    assert loaded[0].tags.品类
+    own = next(r for r in loaded if r.id == record.id)
+    assert own.style_code == "516083" and own.tags.品类
     with catalog._database() as db:
         found = db.execute(
             f"SELECT id FROM records WHERE {json_extract('payload', '$.source_category')} = '本厂产品' "
@@ -206,6 +226,26 @@ def test_mysql_copy_json_and_upsert_when_server_is_local(store, monkeypatch):
         assert listed[0] == "job-1"
     with pytest.raises(catalog.CatalogConflict):
         catalog.save_catalog([other])
+    # Independent MySQL sessions must make a single decision even without the in-process queue.
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    contenders = [make_record(store, f"mysql-race-{n}", "maroon") for n in range(2)]
+    digest = external_image_index.file_digest(Path(contenders[0].image_path))
+    ready = Barrier(2)
+
+    def accept(candidate):
+        candidate.source_category = "市调拍照"
+        with catalog._database() as db:
+            ready.wait(timeout=10)
+            external_image_index.lock_digests(db, [digest])
+            matches = external_image_index.find_matches(db, [digest])
+            if matches.get(digest):
+                return False
+            catalog._save(db, candidate, image_digest=digest)
+            return True
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sum(pool.map(accept, contenders)) == 1
     client = TestClient(api.app)
     assert client.get("/api/health").json()["database"] == "mysql"
     _CACHE.clear()

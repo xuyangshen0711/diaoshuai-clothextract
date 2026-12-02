@@ -12,7 +12,7 @@ from time import perf_counter
 from typing import Any, Literal
 from uuid import uuid4
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from src import external_image_index
 from src.catalog import (  # noqa: E402
     RAW_DIR,
     CatalogConflict,
@@ -692,6 +693,7 @@ def start_import_job(
     source_categories: list[str] | None = Form(default=None),
     style_codes: list[str] | None = Form(default=None),
     factory_origins: list[FactoryOrigin | Literal[""]] | None = Form(default=None),
+    keep_cross_source_indices: list[int] | None = Form(default=None),
 ):
     if backend == "openai" and not has_openai_key():
         raise HTTPException(status_code=400, detail="请先在本地配置 OPENAI_API_KEY")
@@ -725,6 +727,8 @@ def start_import_job(
                 raise HTTPException(422, "请填写有效的关联款号，例如 516083 或 581188*6")
             codes[index] = parsed.base
     try:
+        keep = set(keep_cross_source_indices or ())
+        import_jobs.validate_cross_source_choices(keep, names, categories)
         origins = import_jobs.upload_origin_assignments(names, categories, codes,
             [v or None for v in factory_origins] if factory_origins else None)
     except ValueError as exc:
@@ -747,7 +751,7 @@ def start_import_job(
             shutil.copyfileobj(upload.file, out)
         paths.append(dest)
     job = import_jobs.create_import(paths, backend, job_id, source_categories=categories,
-                                    display_names=names, style_codes=codes, factory_origins=origins)
+                                    display_names=names, style_codes=codes, factory_origins=origins, keep_cross_source=keep)
     import_jobs.submit_job(job_id)
     return import_jobs.public_job(job)
 
@@ -1034,7 +1038,7 @@ class SourceCategoryUpdate(BaseModel):
 
 
 @app.post("/api/records/source-category")
-def update_source_category(body: SourceCategoryUpdate):
+def update_source_category(body: SourceCategoryUpdate, background_tasks: BackgroundTasks):
     try:
         report = catalog_store.assign_source_category_report(
             body.ids, body.source_category, skip_conflicts=body.skip_conflicts
@@ -1045,6 +1049,8 @@ def update_source_category(body: SourceCategoryUpdate):
         raise
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if report["pending_digests"]:
+        background_tasks.add_task(external_image_index.fill_moved_records, report["pending_digests"])
     records = report["updated"]
     items = []
     if body.return_items and records:

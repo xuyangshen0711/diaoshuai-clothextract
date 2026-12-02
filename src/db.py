@@ -472,6 +472,16 @@ CREATE TABLE IF NOT EXISTS records (
     KEY records_review_status (review_status),
     CONSTRAINT records_status_chk CHECK (review_status IN ('pending','approved','rejected'))
 ) {TABLE_OPTIONS};
+CREATE TABLE IF NOT EXISTS external_image_digests (
+    record_id VARCHAR(64) PRIMARY KEY,
+    image_path VARCHAR(512) NOT NULL,
+    sha256 CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL,
+    KEY external_image_sha256 (sha256, record_id),
+    CONSTRAINT external_image_record_fk FOREIGN KEY (record_id) REFERENCES records(id) ON DELETE CASCADE
+) {TABLE_OPTIONS};
+CREATE TABLE IF NOT EXISTS external_image_lock_buckets (
+    bucket CHAR(2) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY
+) {TABLE_OPTIONS};
 CREATE TABLE IF NOT EXISTS review_events (
     id BIGINT NOT NULL AUTO_INCREMENT,
     record_id VARCHAR(64) NOT NULL,

@@ -48,6 +48,9 @@ def main() -> None:
             if status == "uploaded":
                 uploaded += 1
                 changed = True
+                # Publishing preserves bytes and any previously verified digest.
+                conn.execute("UPDATE external_image_digests SET image_path=? WHERE record_id=? AND image_path=?",
+                             (image_path, row["id"], data["image_path"]))
             elif status == "missing":
                 missing += 1
                 print(f"找不到文件，已跳过 {row['id']}: {data.get('image_path')}")

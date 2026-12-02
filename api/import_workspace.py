@@ -14,7 +14,8 @@ from fastapi.responses import JSONResponse
 from PIL import Image
 from pydantic import BaseModel, Field
 
-from src import catalog, import_jobs, storage
+from src import catalog, external_image_index, import_jobs, storage
+from src.schema import EXTERNAL_SOURCE_CATEGORIES
 from src.factory.origins import FactoryOrigin, existing_style_codes, factory_origin, origin_code, purchased_styles, set_factory_origins
 from src.factory.codes import image_style_code, parse_style_code
 from src.factory.excel_io import KIND_LABELS, workbook_table_kind
@@ -180,13 +181,15 @@ def inspect_files(files: list[UploadFile] = File(...), category: str = Form(...)
         return inspect_paths(entries, category)
 
 
-def inspect_paths(entries, category):
-    with catalog.read_database() as conn:
-        purchased = purchased_styles(conn) if category == "本厂产品" else frozenset()
-        images = own_factory_images(conn)
-        known = {r[0] for table in ("style_variants", "style_sales", "style_order_lines")
-                 for r in conn.execute(f"SELECT DISTINCT style_code FROM {table}")}
+def inspect_paths(entries, category, *, external_snapshot=None):
+    if category == "本厂产品":
+        with catalog.read_database() as conn:
+            purchased = purchased_styles(conn)
+            images = own_factory_images(conn)
+            known = {r[0] for table in ("style_variants", "style_sales", "style_order_lines")
+                     for r in conn.execute(f"SELECT DISTINCT style_code FROM {table}")}
     result = []
+    digests = {}
     seen = set()
     for path, name, style_code in entries:
         item = {"name": name, "kind": "media", "action": "new", "style_code": "", "message": "待抽取图片"}
@@ -201,6 +204,8 @@ def inspect_paths(entries, category):
                     item["width"], item["height"] = image.size
                     image.verify()
                 item["message"] = "图片可导入"
+                if category in EXTERNAL_SOURCE_CATEGORIES:
+                    digests[len(result)] = external_image_index.upload_digest(path)
                 if category == "本厂产品":
                     code = style_code if style_code is not None else image_style_code(Path(name).name)
                     parsed = parse_style_code(code)
@@ -223,4 +228,24 @@ def inspect_paths(entries, category):
         except Exception:
             item.update(action="invalid", message="文件无法读取，请检查格式或重新导出")
         result.append(item)
-    return {"items": result}
+    pending = 0
+    if digests:
+        with catalog.read_database() as conn:
+            matches = external_image_index.find_matches(conn, digests.values())
+            pending = external_image_index.pending_count(conn)
+        if external_snapshot is not None:
+            external_snapshot.update(external_image_index.match_state(digests.values(), matches))
+        first = {}
+        for i, digest in digests.items():
+            item = result[i]
+            hits = matches.get(digest, {})
+            if hits:
+                item["originals"] = list(hits.values())
+            if category in hits:
+                item.update(action="duplicate", message=f"「{category}」已有相同图片，将跳过")
+            elif digest in first:
+                item.update(action="duplicate", message=f"与本批「{first[digest]}」相同，将跳过")
+            elif hits:
+                item.update(action="cross_source", message="其他来源已有相同图片，可选择保留本次来源")
+            first.setdefault(digest, item["name"])
+    return {"items": result, "unindexed_external_images": pending}

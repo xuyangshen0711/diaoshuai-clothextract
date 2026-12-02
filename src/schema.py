@@ -52,7 +52,8 @@ CATEGORY_GROUPS = {
 }
 
 # 资料大类 sits above 品类 / 风格 / 季节. Only 本厂产品 has archive and sales behavior.
-SOURCE_CATEGORIES = ("本厂产品", "网图趋势", "品牌资料包", "市调拍照")
+EXTERNAL_SOURCE_CATEGORIES = ("网图趋势", "品牌资料包", "市调拍照")
+SOURCE_CATEGORIES = ("本厂产品", *EXTERNAL_SOURCE_CATEGORIES)
 UNCLASSIFIED_SOURCE = "未分类"
 SOURCE_CATEGORY_VALUES = (*SOURCE_CATEGORIES, UNCLASSIFIED_SOURCE)
 

@@ -138,6 +138,14 @@ onMounted(async () => {
         <progress v-if="isActive(job)" :value="job.status === 'extracting' ? job.files_processed : job.processed" :max="job.status === 'extracting' ? job.files_total || 1 : job.total || 1" aria-label="图片处理进度" />
         <p v-if="isActive(job)" class="meta">{{ job.status === 'queued' ? '等待抽取图片，已排队，无需重复提交。' : job.status === 'tagging' ? `本批正在识别 ${job.running} 张，等待 ${job.pending} 张；与其他批次轮流处理。` : job.current_file }}</p><p v-else>{{ job.message }}</p><p v-if="job.total" class="meta">处理 {{ job.processed }} / {{ job.total }} 张，成功 {{ job.succeeded }} 张<span v-if="job.skipped">，跳过相同图 {{ job.skipped }} 张</span><span v-if="job.filtered">，过滤 {{ job.filtered }} 张</span><span v-if="job.failed">，失败 {{ job.failed }} 张</span></p>
         <div class="toolbar"><RouterLink v-if="job.succeeded && !isActive(job)" class="btn small" :to="{ path: '/', query: job.kind === 'import' ? { batch: job.id } : {} }">查看本批图片</RouterLink><button v-if="job.backend === 'deferred' && job.succeeded && !isActive(job) && backend !== 'deferred' && backend !== 'mock'" class="btn small" :disabled="!!busy" @click="classify(job)">继续分类本批</button><button v-if="['partial', 'failed', 'interrupted', 'awaiting_ai'].includes(job.status)" class="btn small" :disabled="!!busy || (job.backend === 'deferred' && ['deferred', 'mock'].includes(backend))" @click="retry(job)">{{ job.status === 'awaiting_ai' ? '继续 AI 分类' : job.pending || job.status === 'interrupted' ? '继续未完成项' : `仅重试失败项（${job.failed || job.errors.length}）` }}</button></div><p v-if="['partial', 'failed', 'interrupted'].includes(job.status)" class="meta">修复提示中的问题后再重试，已成功的图片不会重复分类；失败图片的原件仍保留在任务中。</p><details v-if="job.errors.length"><summary>查看 {{ job.errors.length }} 项异常</summary><ul><li v-for="(item, index) in job.errors" :key="index">{{ item.name }}：{{ item.message }}</li></ul></details>
+        <details v-if="job.duplicate_examples?.length">
+          <summary>查看已跳过的重复图示例</summary>
+          <ul><li v-for="(item, i) in job.duplicate_examples" :key="i">{{ item.file }} ·
+            <RouterLink :to="{ name: 'record', params: { id: item.original.id } }" target="_blank" rel="noopener">
+              查看原图 · {{ item.original.category }} / {{ item.original.name }}
+            </RouterLink>
+          </li></ul>
+        </details>
         <details v-if="visibleFiles(job).length && !isActive(job)" class="job-source-files">
           <summary>管理原始文件（{{ visibleFiles(job).length }}）</summary>
           <ul>

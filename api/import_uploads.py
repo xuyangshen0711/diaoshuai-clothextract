@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -15,7 +16,7 @@ from fastapi import APIRouter, File, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
 
 from api.import_workspace import inspect_paths
-from src import catalog, import_jobs
+from src import catalog, external_image_index, import_jobs
 from src.extract.office import SUPPORTED_SUFFIXES, IMAGE_SUFFIXES
 from src.factory.origins import FactoryOrigin
 from src.factory.codes import parse_style_code
@@ -23,6 +24,7 @@ from src.schema import coerce_source_category
 from src.tag.tagger import has_deepseek_key, has_openai_key
 from src.tag.images import MAX_SOURCE_BYTES
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix='/api/import/uploads')
 CHUNK_BYTES = 4 * 1024 * 1024
 MAX_FILE_BYTES = 512 * 1024 * 1024
@@ -74,6 +76,7 @@ class UploadPlan(BaseModel):
 
 
 class CommitPlan(BaseModel):
+    keep_cross_source_indices: list[int] = Field(default_factory=list, max_length=1000)
     factory_origins: dict[int, FactoryOrigin] = Field(default_factory=dict)
     indices: list[int] = Field(min_length=1, max_length=1000)
     backend: Literal['openai', 'deepseek', 'mock', 'deferred']
@@ -114,6 +117,27 @@ def _public(identifier, data):
         for index, entry in enumerate(data['files'])
         for path in [_path(identifier, index, entry)]
     ]}
+
+
+def _seal_upload(identifier, data, job):
+    # Only discard staging copies explicitly left out of a completed, checked batch.
+    # Original files assigned to a job retain their normal download/retry lifetime.
+    if not data.get("committed"):
+        data["committed"] = True
+        _write(identifier, data)
+    inspected = data.get("inspected_duplicates")
+    if not inspected:
+        return
+    kept = {source["path"] for source in job["files"]}
+    for index, row in enumerate(inspected["items"]):
+        if row["action"] not in {"duplicate", "cross_source"}:
+            continue
+        path = _path(identifier, index, data["files"][index])
+        if str(path) not in kept:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("临时重复图片未清理：%s / %s", identifier, index)
 
 
 def _existing_job(identifier):
@@ -245,7 +269,23 @@ def inspect_upload(identifier: str):
     with _lock(identifier):
         data = _read(identifier)
         _set_activity(identifier, False)
-        return inspect_paths(_entries(identifier, data, range(len(data['files']))), data['category'])
+        previous = data.get("inspected_duplicates")
+        if data.get("committed") and previous and any(
+            not _path(identifier, i, data["files"][i]).is_file()
+            for i, row in enumerate(previous["items"]) if row["action"] in {"duplicate", "cross_source"}
+        ):
+            return previous
+        snapshot = {}
+        result = inspect_paths(_entries(identifier, data, range(len(data['files']))), data['category'],
+                               external_snapshot=snapshot)
+        if not data.get("committed") and (snapshot or data.get("external_snapshot")):
+            data["external_snapshot"] = snapshot
+            if any(row["action"] in {"duplicate", "cross_source"} for row in result["items"]):
+                data["inspected_duplicates"] = result
+            else:
+                data.pop("inspected_duplicates", None)
+            _write(identifier, data)
+        return result
 
 
 @router.post('/{identifier}/commit', status_code=202)
@@ -257,8 +297,7 @@ def commit_upload(identifier: str, plan: CommitPlan):
         if existing:
             if not data.get('committed') and existing['status'] == 'queued':
                 import_jobs.submit_job(identifier)
-                data['committed'] = True
-                _write(identifier, data)
+            _seal_upload(identifier, data, existing)
             return import_jobs.public_job(existing)  # Never submit a paid batch twice.
         if plan.backend == 'openai' and not has_openai_key() or plan.backend == 'deepseek' and not has_deepseek_key():
             raise HTTPException(400, '所选 AI 服务尚未配置，请选择可用服务。')
@@ -267,6 +306,15 @@ def commit_upload(identifier: str, plan: CommitPlan):
         selected = sorted(plan.indices)
         if plan.factory_origins.keys() - set(selected):
             raise HTTPException(422, "只能为已选文件设置款式来源")
+        keep = set(plan.keep_cross_source_indices)
+        if keep - set(selected):
+            raise HTTPException(422, "只能为已选图片保留跨来源记录")
+        expected = data.get("external_snapshot")
+        if expected:
+            with catalog.read_database() as conn:
+                matches = external_image_index.find_matches(conn, expected)
+            if external_image_index.match_state(expected, matches) != expected:
+                raise HTTPException(409, "图库中的相同图片已变化，请重新检查文件后再提交。")
         entries = _entries(identifier, data, selected)
         codes = []
         for path, name, code in entries:
@@ -283,9 +331,12 @@ def commit_upload(identifier: str, plan: CommitPlan):
                 [plan.factory_origins.get(i) for i in selected])
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
-        job = import_jobs.create_import([e[0] for e in entries], plan.backend, identifier,
-            source_categories=categories, display_names=names, style_codes=codes, factory_origins=origins)
+        try:
+            job = import_jobs.create_import([e[0] for e in entries], plan.backend, identifier,
+                source_categories=categories, display_names=names, style_codes=codes, factory_origins=origins,
+                keep_cross_source={offset for offset, index in enumerate(selected) if index in keep})
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
         import_jobs.submit_job(identifier)
-        data['committed'] = True
-        _write(identifier, data)
+        _seal_upload(identifier, data, job)
         return import_jobs.public_job(job)

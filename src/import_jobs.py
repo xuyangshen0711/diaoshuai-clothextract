@@ -13,7 +13,7 @@ from threading import Event, Lock, RLock
 import time
 from uuid import uuid4
 
-from src import catalog
+from src import catalog, external_image_index
 from src.catalog import CatalogConflict
 from src.db import MYSQL_IMPORT_JOBS, insert_order, is_mysql, json_extract, on_conflict_update
 from src.images import warm_thumbnail_from_local
@@ -24,7 +24,7 @@ from src.factory.codes import image_style_code
 from src.factory.origins import FactoryOrigin, origin_code, set_factory_origins
 from src.factory.excel_io import KIND_LABELS, workbook_table_kind
 from src.factory.tables import find_own_factory
-from src.schema import UNCLASSIFIED_SOURCE, ImageRecord
+from src.schema import EXTERNAL_SOURCE_CATEGORIES, UNCLASSIFIED_SOURCE, ImageRecord
 from src.tag.tagger import apply_suggestion, get_tagger, needs_tagging
 from src.tag.openai_tagger import validate_suggestion
 from src.tag.errors import provider_error
@@ -122,7 +122,10 @@ def public_job(job):
     message = job.get("message", "")
     if job["status"] == "completed" and "审核" in message:
         message = "有效识别结果已自动入库，可在图库随时修改标签。"
+    duplicates = [i for i in job["items"] if i["state"] == "done" and i.get("duplicate_of")]
     return {
+        "duplicate_examples": [{"file": i["record"]["source"]["source_file"], "original": i["duplicate_of"]}
+                               for i in duplicates[:5]],
         "id": job["id"], "kind": job["kind"], "backend": job["backend"], "status": job["status"],
         "name": job["name"], "created_at": job["created_at"], "updated_at": job["updated_at"],
         "total": len(job["items"]), "processed": processed, "succeeded": done - filtered - skipped,
@@ -165,8 +168,15 @@ def upload_origin_assignments(names, categories, codes, origins) -> dict[str, Fa
     return assignments
 
 
+def validate_cross_source_choices(indices, names, categories):
+    for i in indices:
+        if (not 0 <= i < len(names) or categories[i] not in EXTERNAL_SOURCE_CATEGORIES
+                or Path(names[i]).suffix.lower() not in IMAGE_SUFFIXES):
+            raise ValueError("仅外部来源的已选图片可以保留跨来源记录")
+
+
 def create_import(files: list[Path], backend: str, job_id=None, source_categories=None, display_names=None,
-                  *, style_codes=None, factory_origins: dict[str, FactoryOrigin] | None = None):
+                  *, style_codes=None, factory_origins: dict[str, FactoryOrigin] | None = None, keep_cross_source=()):
     names = list(display_names or [p.name for p in files])
     if source_categories is not None and len(list(source_categories)) != len(files):
         raise ValueError("每个文件都要有对应的资料大类")
@@ -174,6 +184,7 @@ def create_import(files: list[Path], backend: str, job_id=None, source_categorie
     codes = list(style_codes) if style_codes is not None else [""] * len(files)
     if len(codes) != len(files):
         raise ValueError("每张图片都要有对应的关联款号")
+    validate_cross_source_choices(keep_cross_source, names, categories)
     label = "、".join(names)
     if len(names) > 4:
         label = "、".join(names[:3]) + f" 等 {len(names)} 个文件"
@@ -182,6 +193,8 @@ def create_import(files: list[Path], backend: str, job_id=None, source_categorie
         "path": str(path), "name": name, "display_name": name, "state": "pending", "error": "",
         "source_category": category, "style_code": code,
     } for path, name, category, code in zip(files, names, categories, codes)]
+    for i in keep_cross_source:
+        job["files"][i]["keep_cross_source"] = True
     with mutation_lock, catalog._database() as conn:
         _table(conn)
         if factory_origins:
@@ -305,6 +318,35 @@ def _cleanup_checkpoint_image(path, record):
         logging.getLogger(__name__).warning("款式 %s 的未引用图片副本未清理，任务结果已保存", record.id)
 
 
+def _discard_duplicate_copy(item):
+    ref = item["record"]["image_path"]
+    if storage.is_remote(ref):
+        return
+    try:
+        match = catalog.get_record(item["duplicate_of"]["id"])
+        if match:
+            _cleanup_checkpoint_image(ref, match)
+    except Exception:
+        logging.getLogger(__name__).warning("重复图片已跳过，暂未清理抽取副本")
+
+
+def _duplicate_for(job, item, matches):
+    index = item.get("source_index")
+    source = job["files"][index] if isinstance(index, int) and 0 <= index < len(job["files"]) else {}
+    keep = source.get("keep_cross_source", False)
+    hits = matches.get(item["image_sha256"], {})
+    return external_image_index.blocking_original(hits, item["record"]["source_category"], keep)
+
+
+def _skip_external_duplicate(conn, job, item):
+    digest = item["image_sha256"]
+    external_image_index.lock_digests(conn, [digest])
+    hit = _duplicate_for(job, item, external_image_index.find_matches(conn, [digest]))
+    if hit:
+        item.update(state="done", error="", skipped=True, duplicate_of=hit)
+    return bool(hit)
+
+
 def _tag_replacement(item, tagger, job, state_lock) -> str:
     """Attach a re-uploaded 本厂产品 photo to the existing 款号. Returns insert when the target is gone."""
     target_id = item["replacement_of"]
@@ -344,6 +386,54 @@ def _tag_replacement(item, tagger, job, state_lock) -> str:
     if previous_pending and previous_pending != current.pending_image_path:
         _cleanup_checkpoint_image(previous_pending, current)
     return "done"
+
+
+def _prepare_external_items(job) -> bool:
+    """Hash extracted photos locally and settle already-known duplicates, including deferred batches."""
+    pending = []
+    for item in job["items"]:
+        record = item["record"]
+        if (item["state"] != "pending" or record.get("source_category") not in EXTERNAL_SOURCE_CATEGORIES
+                or record.get("source", {}).get("source_type") not in {"image", "upload"}):
+            continue
+        if not item.get("image_sha256"):
+            try:
+                extracted = storage.local_file(record["image_path"])
+                source_index = item.get("source_index")
+                if isinstance(source_index, int) and 0 <= source_index < len(job["files"]):
+                    raw = storage.local_file(job["files"][source_index]["path"])
+                    item["image_sha256"] = external_image_index.upload_digest(raw, extracted=extracted)
+                else:
+                    item["image_sha256"] = external_image_index.archived_digest(
+                        extracted, record["image_path"], record["source"])
+            except Exception:
+                item.update(state="failed", error="无法读取原图进行查重，请检查文件后重试。")
+                continue
+        pending.append(item)
+    if not pending:
+        return False
+
+    digests = {i["image_sha256"] for i in pending}
+    with catalog.read_database() as conn:
+        matches = external_image_index.find_matches(conn, digests)
+    candidates = [i for i in pending if _duplicate_for(job, i, matches)]
+    if not candidates:
+        return False
+    skipped = []
+    with catalog._database(bump_catalog=False) as conn:
+        digests = {i["image_sha256"] for i in candidates}
+        external_image_index.lock_digests(conn, digests)
+        matches = external_image_index.find_matches(conn, digests)
+        for item in candidates:
+            hit = _duplicate_for(job, item, matches)
+            if hit:
+                item.update(state="done", error="", skipped=True, duplicate_of=hit)
+                skipped.append(item)
+        if skipped:
+            _put(conn, job)
+    for item in skipped:
+        _discard_duplicate_copy(item)
+    return bool(skipped)
 
 
 def _prepare_job(job_id, completion):
@@ -416,6 +506,11 @@ def _prepare_job(job_id, completion):
                 source["state"], source["error"] = "failed", friendly_error(exc)
             with catalog._database(bump_catalog=False) as conn:
                 _put(conn, job)
+        if job["kind"] == "import" and _prepare_external_items(job) and all(i["state"] == "done" for i in job["items"]):
+            _complete_job(job)
+            _release_submission(job_id, completion)
+            completion.set_result(None)
+            return
         if job["backend"] == "deferred":
             pending = any(i["state"] == "pending" for i in job["items"])
             _release_submission(job_id, completion)
@@ -448,6 +543,8 @@ def _prepare_job(job_id, completion):
         if pending:
             def resource(item):
                 record = item['record']
+                if item.get("image_sha256"):
+                    return "external-image:" + item["image_sha256"]
                 if record.get('source_category') == '本厂产品' and record.get('style_code'):
                     return 'style:' + record['style_code']
                 return 'record:' + (item.get('replacement_of') or record['id'])
@@ -494,6 +591,16 @@ def _process_item(job, item, tagger, state_lock, stop_event, flush_state=None):
             with state_lock:
                 item.pop('replacement_of', None)
         record = ImageRecord.model_validate(item['record'])
+        digest = item.get("image_sha256") if job["kind"] == "import" else None
+        if digest:
+            with catalog.read_database() as conn:
+                hit = _duplicate_for(job, item, external_image_index.find_matches(conn, [digest]))
+            if hit:
+                with _item_checkpoint(job, item, state_lock, bump_catalog=False) as conn:
+                    skipped = _skip_external_duplicate(conn, job, item)
+                if skipped:
+                    _discard_duplicate_copy(item)
+                    return False
         current_rec = catalog.get_record(record.id)
         if current_rec is not None and current_rec.revision != record.revision:
             raise CatalogConflict('这张图片已更新，请检查后重试')
@@ -502,10 +609,14 @@ def _process_item(job, item, tagger, state_lock, stop_event, flush_state=None):
         validate_suggestion(suggestion)
         # Commit the result and checkpoint together. Sibling completions cannot overwrite it.
         with _item_checkpoint(job, item, state_lock) as conn:
-            apply_suggestion(record, suggestion, tagger.name)
-            record.revision = catalog._save(conn, record)
-            warm_thumbnail_from_local(record, local_before_save)
-            item.update(state='done', error='', filtered=False, record=record.model_dump())
+            skipped = bool(digest) and _skip_external_duplicate(conn, job, item)
+            if not skipped:
+                apply_suggestion(record, suggestion, tagger.name)
+                record.revision = catalog._save(conn, record, image_digest=digest)
+                warm_thumbnail_from_local(record, local_before_save)
+                item.update(state='done', error='', filtered=False, record=record.model_dump())
+        if skipped:
+            _discard_duplicate_copy(item)
     except Exception as exc:
         blocked = getattr(exc, 'status_code', None) in {401, 402, 403, 429} or getattr(exc, 'code', None) == 'insufficient_quota'
         if blocked:
@@ -533,7 +644,10 @@ def _complete_job(job):
                "识别完成，图片已入库并可检索；可在图库修改标签" if kept else
                "图片均不是服装款式图，已全部过滤" if filtered else
                "未找到需要处理的图片，请检查资料内容" if not successes else
-               "图片与已有款号相同，未重复导入")
+               "已跳过相同图片，未重复导入")
+    duplicate_count = sum(1 for item in job["items"] if item.get("duplicate_of"))
+    if duplicate_count and kept and not blocked:
+        message += f"（已跳过 {duplicate_count} 张外部重复图片）"
     if filtered and not blocked:
         message += f"（已自动过滤 {filtered} 张非款式图）"
     replacements = sum(item["state"] == "done" and bool(item.get("replacement")) for item in job["items"])

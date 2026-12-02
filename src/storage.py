@@ -7,6 +7,9 @@ References stored in the database are either a filesystem path (local mode) or
 from __future__ import annotations
 
 import contextvars
+from contextlib import contextmanager
+from io import BytesIO
+from tempfile import TemporaryDirectory
 import hashlib
 import os
 from concurrent.futures import ThreadPoolExecutor
@@ -264,6 +267,51 @@ def local_file(ref: str | Path) -> Path:
     return cache
 
 
+@contextmanager
+def temporary_original(ref: str, *, max_bytes: int):
+    """Read a verified warm object or a size-bounded temporary copy, without populating oss-cache."""
+    if not is_remote(ref):
+        yield Path(ref)
+        return
+    key = _key(ref)
+    meta = _head(ref)
+    size = int(getattr(meta, "content_length", 0) or 0)
+    etag = str(getattr(meta, "etag", "") or "").strip('"')
+    root = _cache_root().resolve()
+    cache = (root / key).resolve()
+    if cache.is_relative_to(root) and etag and size:
+        stamp = cache.with_name(cache.name + ".etag")
+        try:
+            warm = cache.stat().st_size == size and stamp.read_text(encoding="utf-8").strip() == etag
+        except OSError:
+            warm = False
+        if warm:
+            yield cache
+            return
+    if not 0 < size <= max_bytes:
+        raise ValueError("历史原图为空或超过临时文件上限")
+    with TemporaryDirectory(prefix="external-image-") as folder:
+        path = Path(folder) / ("original" + Path(key).suffix)
+        headers = {"If-Match": f'"{etag}"'} if etag else {}
+        obj = _bucket().get_object(key, headers=headers)
+        try:
+            with path.open("wb") as output:
+                while output.tell() < size:
+                    block = obj.read(min(1024 * 1024, size - output.tell()))
+                    if not block or len(block) > size - output.tell():
+                        raise OSError("历史原图大小与对象版本不一致")
+                    output.write(block)
+                if obj.read(1):
+                    raise OSError("历史原图大小与对象版本不一致")
+        finally:
+            # oss2 wraps the underlying requests response; BytesIO is used by the local test bucket.
+            response = getattr(getattr(obj, "resp", None), "response", obj)
+            close = getattr(response, "close", None)
+            if close:
+                close()
+        yield path
+
+
 def cached_local_file(ref: str | Path) -> Path:
     """Return local file path, trusting an existing oss-cache copy + etag without a remote HEAD."""
     if not is_remote(ref):
@@ -378,6 +426,9 @@ class MemoryBucket:
 
     def put_object_from_file(self, key: str, filename: str) -> None:
         self.objects[key] = Path(filename).read_bytes()
+
+    def get_object(self, key: str, *, headers=None):
+        return BytesIO(self.objects[key])
 
     def get_object_to_file(self, key: str, filename: str) -> None:
         Path(filename).parent.mkdir(parents=True, exist_ok=True)
