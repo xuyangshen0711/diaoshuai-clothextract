@@ -102,9 +102,9 @@ async function generate() {
 }
 
 const EXPORT_META: Record<SeasonExportScope, { prefix: string; label: string; sheets: string }> = {
-  tracking: { prefix: '日常订补跟踪', label: '日常跟踪（3表）', sheets: '3 张日常跟踪表（市场款号订补情况、单款销售周期、订单与备单的对比）+ 口径说明' },
+  tracking: { prefix: '日常订补跟踪', label: '日常跟踪（4表）', sheets: '4 张日常跟踪表（市场款号订补情况、单款销售周期、订单与备单的对比、分款分色订单汇总）+ 口径说明' },
   review: { prefix: '季度款式复盘', label: '季度复盘（6表）', sheets: '6 张季度复盘表（按品类/按材质等级表、材质与品类对比、纱线颜色、设计师工艺师）+ 口径说明' },
-  all: { prefix: '季度款式分析', label: '完整合集（9表）', sheets: '全部 9 张表 + 口径说明' },
+  all: { prefix: '季度款式分析', label: '完整合集（10表）', sheets: '全部 10 张表 + 口径说明' },
 }
 
 async function download(scope: SeasonExportScope) {
@@ -169,13 +169,13 @@ function groupCells(row: SeasonGroupRow) {
       <div v-if="report" class="analytics-export season-export-bar">
         <p v-if="changed">筛选条件已调整，请重新点击「生成季度款式分析」后再导出。</p>
         <div v-else class="season-export-desc">
-          <p><strong>日常跟踪（3表）· 本厂＋外采</strong>：市场款号订补情况、单款销售周期、订单与备单的对比（高频使用、导出快）。</p>
+          <p><strong>{{ EXPORT_META.tracking.label }} · 本厂＋外采</strong>：市场款号订补情况、单款销售周期、订单与备单的对比、分款分色订单汇总。</p>
           <p><strong>季度复盘（6表）· 仅本厂</strong>：按品类/按材质等级表（带高清图）、材质与品类对比、纱线颜色、设计师工艺师。</p>
         </div>
         <div class="season-export-actions">
-          <button type="button" class="analytics-primary" :disabled="downloading || preparing || changed" @click="download('tracking')">{{ downloadingScope === 'tracking' ? '正在导出日常跟踪…' : '导出日常跟踪（3表）' }}</button>
+          <button type="button" class="analytics-primary" :disabled="downloading || preparing || changed" @click="download('tracking')">{{ downloadingScope === 'tracking' ? '正在导出日常跟踪…' : '导出' + EXPORT_META.tracking.label }}</button>
           <button type="button" class="season-btn-secondary" :disabled="downloading || preparing || changed" @click="download('review')">{{ downloadingScope === 'review' ? '正在导出季度复盘…' : '导出季度复盘（6表）' }}</button>
-          <button type="button" class="season-btn-secondary" :disabled="downloading || preparing || changed" @click="download('all')">{{ downloadingScope === 'all' ? '正在导出完整合集…' : '导出完整合集（9表）' }}</button>
+          <button type="button" class="season-btn-secondary" :disabled="downloading || preparing || changed" @click="download('all')">{{ downloadingScope === 'all' ? '正在导出完整合集…' : '导出' + EXPORT_META.all.label }}</button>
         </div>
       </div>
       <p v-if="error" class="analytics-error" role="alert">{{ error }}</p>

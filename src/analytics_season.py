@@ -18,6 +18,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
+from decimal import Decimal, ROUND_HALF_UP
 from io import BytesIO
 from typing import Literal
 
@@ -534,13 +535,26 @@ def _people(data: _Data, calc: _Calc) -> dict:
     return out
 
 
+@dataclass
+class _ColorOrders:
+    quantity: int = 0
+    amount: Decimal = Decimal(0)
+    customers: set[str] = field(default_factory=set)
+
+
 def _order_table(data: _Data, calc: _Calc) -> list[dict]:
-    agg = defaultdict(lambda: {"q": 0, "a": 0.0, "c": set(), "rq": 0, "rc": set(), "new_q": 0, "new_rq": 0})
+    agg = defaultdict(lambda: {"q": 0, "c": set(), "rq": 0, "rc": set(), "new_q": 0, "new_rq": 0,
+                               "colors": defaultdict(_ColorOrders)})
     for o in data.orders:
         g = agg[o["code"]]
         g["q"] += o["qty"]
-        g["a"] += o["amt"]
         g["c"].add(o["cust"])
+        color = "+".join(part.strip() for part in _SPLIT_COLOR.split(o["color"]))
+        color_orders = g["colors"][color]
+        color_orders.quantity += o["qty"]
+        color_orders.amount += Decimal(str(o["amt"]))
+        if o["cust"]:
+            color_orders.customers.add(o["cust"])
         new = bool(o["day"] and data.compare and o["day"] > data.compare)
         if new:
             g["new_q"] += o["qty"]
@@ -552,8 +566,14 @@ def _order_table(data: _Data, calc: _Calc) -> list[dict]:
     rows = []
     for code, g in sorted(agg.items(), key=lambda kv: (-kv[1]["q"], kv[0])):
         s = data.styles.get(code)
+        colors = [
+            {"color": name, "quantity": orders.quantity,
+             "amount": float(orders.amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
+             "customers": len(orders.customers)}
+            for name, orders in sorted(g["colors"].items(), key=lambda item: (-item[1].quantity, item[0]))
+        ]
         rows.append({**calc.style_item(code), "material": s.material_raw if s else "", "type": customer_type(code),
-                     "category": s.cat1 if s else "", "customers": len(g["c"]), "growth": g["new_q"],
+                     "category": s.cat1 if s else "", "colors": colors, "customers": len(g["c"]), "growth": g["new_q"],
                      "replenishment": g["rq"], "replenishment_customers": len(g["rc"]), "new_replenishment": g["new_rq"]})
     return rows
 
@@ -943,8 +963,8 @@ def render_season_workbook(report: dict, thumbnails: dict[str, bytes], *, export
     seasons = "、".join(scope["seasons"])
     detail = report["detail"]
     scope_titles = {
-        "all": "季度款式分析（完整 9 表）",
-        "tracking": "日常订补与备单跟踪（3 表）",
+        "all": "季度款式分析（完整 10 表）",
+        "tracking": "日常订补与备单跟踪（4 表）",
         "review": "季度款式复盘汇总（6 表）",
     }
     include_tracking = export_scope in ("all", "tracking")
@@ -971,6 +991,7 @@ def render_season_workbook(report: dict, thumbnails: dict[str, bytes], *, export
         "等级按单款累计订单件数（订单 + 补单）：" + "，".join(f"{g['name']} ≥ {g['min']:,}" for g in report["grades"])
         + "；没进生产数据的款归「无产量」",
         "不计入销量：备单（订单数据填了备货数）、1 件的小备单、没有金额的发样（后期退回）",
+        *(["分款分色订单汇总按完整配色合计订单与补单的件数、金额。同一客户在同款同色下计一次，未填客户名的明细只计件数和金额。"] if include_tracking else []),
         "品类规划：长袖套衫(含长袖半高领) / 长袖开衫 / 短/中袖套衫 / 短袖开衫 / 下半身/连衣裙(半身裙+裤装+连衣裙) / 小品类(背心+吊带+马甲+配饰+披肩) / 童装",
         "原料归类：AB 纱并入同名原料（名称带 /AB）；外购成分类原料统一归「其他原料」",
         "设计师、工艺师表：下展厅比、动销率、生产比都除以设计款式数量（款式指示书）",
@@ -1131,6 +1152,25 @@ def render_season_workbook(report: dict, thumbnails: dict[str, bytes], *, export
             r = table(ws, r, [title, "设计款式数量", "下展厅款式数量", "下展厅比", "订单款式数量", "动销率", "生产款式数量", "生产比"],
                       rows, [None, num, num, pct, num, pct, num, pct], [12, 12, 14, 10, 12, 9, 12, 9]) + 1
         note(ws, r, "设计款式数量 = 款式指示书的款数；下展厅 = 进入商品资料的款；下展厅比、动销率、生产比都除以设计款式数量。")
+
+    if include_tracking:
+        ws = wb.create_sheet("分款分色订单汇总")
+        orders = detail["orders_table"]
+        rows = [
+            ["", style["code"], color["color"], color["quantity"], color["amount"], color["customers"]]
+            for style in orders for color in style["colors"]
+        ]
+        table(ws, 1, ["图片", "款号", "颜色", "数量", "金额", "订单客户数量"], rows,
+              [None, None, None, num, "#,##0.00", num], [15, 20, 28, 13, 18, 18])
+        first_row = 2
+        for style in orders:
+            color_count = len(style["colors"])
+            if put_image(ws, style["image_url"], f"A{first_row}", TABLE_IMG_BOX):
+                # Spread the cover height across this style's colors to keep adjacent rows compact.
+                for row in range(first_row, first_row + color_count):
+                    ws.row_dimensions[row].height = max(18, 92 / color_count)
+            first_row += color_count
+        ws.freeze_panes = "C2"
 
     out = BytesIO()
     wb.save(out)

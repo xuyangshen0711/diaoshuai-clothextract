@@ -141,9 +141,9 @@ def test_sources_for_styles_without_photos_persist_and_split_all_report_sheets(s
     assert {r["name"] for r in mixed["people"]["designer"]} == {"曹丹云", "（未填）"}
     for scope in ("tracking", "review", "all"):
         book = load_workbook(BytesIO(render_season_workbook(mixed, {}, export_scope=scope)))
-        assert len(book.sheetnames) == {"tracking": 4, "review": 7, "all": 10}[scope]
+        assert len(book.sheetnames) == {"tracking": 5, "review": 7, "all": 11}[scope]
         if scope != "review":
-            for sheet in ("市场款号订补情况", "单款销售周期", "订单与备单的对比"):
+            for sheet in ("市场款号订补情况", "单款销售周期", "订单与备单的对比", "分款分色订单汇总"):
                 assert any("663169" in row for row in book[sheet].values)
         if scope != "tracking":
             for name in ("按品类的款式等级表", "按材质的款式等级表", "按品类的生产销售对比",

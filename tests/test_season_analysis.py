@@ -261,8 +261,11 @@ def test_season_report_rules_and_workbook(store):
     book = load_workbook(BytesIO(blob))
     assert book.sheetnames == ["口径说明", "市场款号订补情况", "单款销售周期", "按品类的款式等级表", "按材质的款式等级表",
                                "按材质的生产销售对比", "按品类的生产销售对比", "按纱线颜色的生产销售", "订单与备单的对比",
-                               "设计师工艺师动销统计"]
+                               "设计师工艺师动销统计", "分款分色订单汇总"]
     assert len(book["按材质的款式等级表"]._images) >= 1 and len(book["市场款号订补情况"]._images) == 2  # 品牌专款共用基础款图
+    color_sheet = book["分款分色订单汇总"]
+    assert [(img.anchor._from.col, img.anchor._from.row) for img in color_sheet._images] == [(0, 1), (0, 3)]
+    assert all(img._data() == thumb.getvalue() for img in color_sheet._images)
     assert book["市场款号订补情况"]._images[0].width >= 90
     assert book["按材质的款式等级表"].column_dimensions["M"].width == 17  # 按材质每行 12 张图（B..M 列）
     cat_ws = book["按品类的款式等级表"]
@@ -281,12 +284,37 @@ def test_season_report_rules_and_workbook(store):
     assert category_plan("手套") == "小品类"
 
     tracking_book = load_workbook(BytesIO(render_season_workbook(market_only, {record.id: thumb.getvalue()}, export_scope="tracking")))
-    assert tracking_book.sheetnames == ["口径说明", "市场款号订补情况", "单款销售周期", "订单与备单的对比"]
+    assert tracking_book.sheetnames == ["口径说明", "市场款号订补情况", "单款销售周期", "订单与备单的对比", "分款分色订单汇总"]
     assert len(tracking_book["市场款号订补情况"]._images) == 1
+    assert all(row[1] != "663169索菲娅" for row in tracking_book["分款分色订单汇总"].values)
 
     review_book = load_workbook(BytesIO(render_season_workbook(market_only, {record.id: thumb.getvalue()}, export_scope="review")))
     assert review_book.sheetnames == ["口径说明", "按品类的款式等级表", "按材质的款式等级表", "按材质的生产销售对比",
                                       "按品类的生产销售对比", "按纱线颜色的生产销售", "设计师工艺师动销统计"]
+
+
+def test_tracking_workbook_totals_by_style_and_full_color(store):
+    path = sheet(store, "orders.xlsx", LINES, [
+        line("订单", "990215*7", "蓝+白", "M", 9, 99.90, "2026-10-01", "", "SO1"),
+        line("订单", "QA7051", "白+红", "S", 4, 45, "2026-10-01", "甲", "SO2"),
+        line("首单", "QA7051", "红+白", "M", 10, 123.45, "2026-10-01", "甲", "SO3"),
+        line("补单", "QA7051", "红 ＋ 白", "L", 2, 23.56, "2026-10-02", "甲", "SO4"),
+        line("订单", "QA7051", "红+白", "S", 3, 30.50, "2026-10-03", "乙", "SO5"),
+        line("订单", "QA7051", "红+白", "M", 8, None, "2026-10-01", "本厂", "SO6", stock=8),
+        line("订单", "QA7051", "未来配色", "M", 50, 500, "2026-10-04", "甲", "SO7"),
+    ])
+    confirm_table(preview_table(path, path.name, "sales")["token"], replace_season=True)
+    with catalog.read_database() as conn:
+        report = build_season_report(conn, SeasonFilters(seasons=["2026秋"], cutoff="2026-10-03"), full=True)
+    book = load_workbook(BytesIO(render_season_workbook(report, {}, export_scope="tracking")))
+    colors = book["分款分色订单汇总"]
+    assert list(colors.values) == [
+        ("图片", "款号", "颜色", "数量", "金额", "订单客户数量"),
+        (None, "QA7051", "红+白", 15, 177.51, 2),
+        (None, "QA7051", "白+红", 4, 45, 1),
+        (None, "990215*7", "蓝+白", 9, 99.90, 0),
+    ]
+    assert colors["E2"].number_format == "#,##0.00"
 
 
 def test_season_endpoints_require_analytics_unlock_and_export(store, monkeypatch):
@@ -313,7 +341,7 @@ def test_season_endpoints_require_analytics_unlock_and_export(store, monkeypatch
         "filters": {**filters, "cutoff": scope["cutoff"], "compare": scope["compare"]},
         "snapshot": snapshot, "export_scope": "tracking"})
     assert exported.status_code == 200, exported.text
-    assert load_workbook(BytesIO(exported.content)).sheetnames == ["口径说明", "市场款号订补情况", "单款销售周期", "订单与备单的对比"]
+    assert load_workbook(BytesIO(exported.content)).sheetnames == ["口径说明", "市场款号订补情况", "单款销售周期", "订单与备单的对比", "分款分色订单汇总"]
     review_exp = client.post("/api/analytics/season/xlsx", json={
         "filters": {**filters, "cutoff": scope["cutoff"], "compare": scope["compare"]},
         "snapshot": snapshot, "export_scope": "review"})
